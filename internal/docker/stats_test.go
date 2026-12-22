@@ -12,7 +12,7 @@ const sampleStatsJSON = `{
     "cpu_usage": {"total_usage": 200000000, "percpu_usage": [100000000, 100000000]},
     "system_cpu_usage": 1000000000,
     "online_cpus": 4,
-    "throttling_data": {"throttled_periods": 7}
+    "throttling_data": {"periods": 100, "throttled_periods": 7}
   },
   "precpu_stats": {
     "cpu_usage": {"total_usage": 100000000},
@@ -52,6 +52,9 @@ func TestContainerStats(t *testing.T) {
 	if math.Abs(st.CPUPercent-100.0) > 0.01 {
 		t.Errorf("CPUPercent = %.2f, want 100.0", st.CPUPercent)
 	}
+	if st.OnlineCPUs != 4 {
+		t.Errorf("OnlineCPUs = %d, want 4", st.OnlineCPUs)
+	}
 	if st.MemUsage != 50000000 {
 		t.Errorf("MemUsage = %d, want 50000000", st.MemUsage)
 	}
@@ -64,7 +67,7 @@ func TestContainerStats(t *testing.T) {
 	if st.BlkReadBytes != 4096 || st.BlkWriteBytes != 8192 {
 		t.Errorf("Blk read=%d write=%d", st.BlkReadBytes, st.BlkWriteBytes)
 	}
-	if st.PIDs != 12 || st.Throttled != 7 {
-		t.Errorf("PIDs=%d Throttled=%d", st.PIDs, st.Throttled)
+	if st.PIDs != 12 || st.ThrottlePeriods != 100 || st.Throttled != 7 {
+		t.Errorf("PIDs=%d Periods=%d Throttled=%d", st.PIDs, st.ThrottlePeriods, st.Throttled)
 	}
 }

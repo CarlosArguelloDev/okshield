@@ -7,8 +7,9 @@ import (
 )
 
 const containersJSON = `[
- {"Id":"bbbbbbbbbbbbbbbbbbbb","Names":["/web"],"Image":"nginx:alpine","State":"running",
+ {"Id":"bbbbbbbbbbbbbbbbbbbb","Names":["/web"],"Image":"nginx:alpine","ImageID":"sha256:imgweb","State":"running",
   "Status":"Up 3 hours","Created":1700000000,
+  "Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"},
   "Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}],
   "Mounts":[{"Type":"volume","Name":"webdata","Source":"/var/lib/docker/volumes/webdata/_data","Destination":"/usr/share/nginx/html","RW":true}],
   "NetworkSettings":{"Networks":{"frontend":{"IPAddress":"172.20.0.2"},"bridge":{"IPAddress":"172.17.0.2"}}}},
@@ -34,6 +35,9 @@ func TestListContainers(t *testing.T) {
 	api, web := got[0], got[1] // sorted by name
 	if api.Name != "api" || web.Name != "web" {
 		t.Fatalf("names = %q,%q", api.Name, web.Name)
+	}
+	if web.ImageID != "sha256:imgweb" || web.ComposeProject != "shop" || web.ComposeService != "web" {
+		t.Errorf("web metadata = %+v", web)
 	}
 	if api.ExitCode() != 137 || web.ExitCode() != -1 {
 		t.Errorf("exit codes = %d,%d", api.ExitCode(), web.ExitCode())

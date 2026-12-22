@@ -7,16 +7,18 @@ import (
 
 // Stats holds a single resource-usage snapshot of a running container.
 type Stats struct {
-	CPUPercent    float64
-	MemUsage      uint64
-	MemLimit      uint64
-	MemPercent    float64
-	NetRxBytes    uint64
-	NetTxBytes    uint64
-	BlkReadBytes  uint64
-	BlkWriteBytes uint64
-	PIDs          uint64
-	Throttled     uint64 // number of CPU throttled periods
+	CPUPercent      float64
+	OnlineCPUs      uint32
+	MemUsage        uint64
+	MemLimit        uint64
+	MemPercent      float64
+	NetRxBytes      uint64
+	NetTxBytes      uint64
+	BlkReadBytes    uint64
+	BlkWriteBytes   uint64
+	PIDs            uint64
+	ThrottlePeriods uint64 // total CPU throttling periods observed
+	Throttled       uint64 // number of CPU throttled periods
 }
 
 type apiStats struct {
@@ -28,6 +30,7 @@ type apiStats struct {
 		SystemCPUUsage uint64 `json:"system_cpu_usage"`
 		OnlineCPUs     uint32 `json:"online_cpus"`
 		ThrottlingData struct {
+			Periods          uint64 `json:"periods"`
 			ThrottledPeriods uint64 `json:"throttled_periods"`
 		} `json:"throttling_data"`
 	} `json:"cpu_stats"`
@@ -70,6 +73,11 @@ func (c *Client) ContainerStats(ctx context.Context, idOrName string) (Stats, er
 func computeStats(r apiStats) Stats {
 	var s Stats
 	s.PIDs = r.PidsStats.Current
+	s.OnlineCPUs = r.CPUStats.OnlineCPUs
+	if s.OnlineCPUs == 0 {
+		s.OnlineCPUs = uint32(len(r.CPUStats.CPUUsage.PerCPUUsage))
+	}
+	s.ThrottlePeriods = r.CPUStats.ThrottlingData.Periods
 	s.Throttled = r.CPUStats.ThrottlingData.ThrottledPeriods
 
 	// Memory usage excluding page cache (matches `docker stats` CLI calculation).

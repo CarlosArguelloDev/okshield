@@ -9,15 +9,18 @@ import (
 // Container is a compact view of a container as returned by the list API.
 // Only fields OkShield renders are kept, to minimise resident memory.
 type Container struct {
-	ID       string
-	Name     string
-	Image    string
-	State    string // running, exited, restarting, paused, dead, created
-	Status   string // human status, e.g. "Exited (1) 2 minutes ago"
-	Created  time.Time
-	Ports    []Port
-	Networks []NetAttachment
-	Mounts   []Mount
+	ID             string
+	Name           string
+	Image          string
+	ImageID        string
+	ComposeProject string
+	ComposeService string
+	State          string // running, exited, restarting, paused, dead, created
+	Status         string // human status, e.g. "Exited (1) 2 minutes ago"
+	Created        time.Time
+	Ports          []Port
+	Networks       []NetAttachment
+	Mounts         []Mount
 }
 
 // ShortID returns the 12-char container id.

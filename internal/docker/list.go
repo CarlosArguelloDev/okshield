@@ -29,14 +29,16 @@ type apiEndpoint struct {
 }
 
 type apiContainer struct {
-	ID              string     `json:"Id"`
-	Names           []string   `json:"Names"`
-	Image           string     `json:"Image"`
-	State           string     `json:"State"`
-	Status          string     `json:"Status"`
-	Created         int64      `json:"Created"`
-	Ports           []apiPort  `json:"Ports"`
-	Mounts          []apiMount `json:"Mounts"`
+	ID              string            `json:"Id"`
+	Names           []string          `json:"Names"`
+	Image           string            `json:"Image"`
+	ImageID         string            `json:"ImageID"`
+	State           string            `json:"State"`
+	Status          string            `json:"Status"`
+	Created         int64             `json:"Created"`
+	Labels          map[string]string `json:"Labels"`
+	Ports           []apiPort         `json:"Ports"`
+	Mounts          []apiMount        `json:"Mounts"`
 	NetworkSettings struct {
 		Networks map[string]apiEndpoint `json:"Networks"`
 	} `json:"NetworkSettings"`
@@ -81,14 +83,17 @@ func (c *Client) ListContainers(ctx context.Context) ([]Container, error) {
 	out := make([]Container, len(raw))
 	for i, r := range raw {
 		out[i] = Container{
-			ID:      r.ID,
-			Name:    containerName(r.Names),
-			Image:   r.Image,
-			State:   r.State,
-			Status:  r.Status,
-			Created: time.Unix(r.Created, 0),
-			Ports:   mapPorts(r.Ports),
-			Mounts:  mapMounts(r.Mounts),
+			ID:             r.ID,
+			Name:           containerName(r.Names),
+			Image:          r.Image,
+			ImageID:        r.ImageID,
+			ComposeProject: r.Labels["com.docker.compose.project"],
+			ComposeService: r.Labels["com.docker.compose.service"],
+			State:          r.State,
+			Status:         r.Status,
+			Created:        time.Unix(r.Created, 0),
+			Ports:          mapPorts(r.Ports),
+			Mounts:         mapMounts(r.Mounts),
 		}
 		out[i].Networks = mapEndpoints(r.NetworkSettings.Networks)
 	}
