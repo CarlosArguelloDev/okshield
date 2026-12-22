@@ -58,3 +58,27 @@ func TestAPIErrorNotFound(t *testing.T) {
 		t.Errorf("error message lost: %v", err)
 	}
 }
+
+func TestGetJSONLimitAndDecodeError(t *testing.T) {
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"ok":`))
+	}))
+	var out map[string]any
+	if err := c.getJSON(context.Background(), "/broken", &out); err == nil {
+		t.Fatal("expected decode error for truncated JSON")
+	}
+
+	// Ensure transport pool is configured for concurrent requests.
+	tr, ok := c.http.Transport.(handlerTransport)
+	if !ok || tr.h == nil {
+		t.Fatalf("unexpected transport in test client")
+	}
+	realCli, err := NewClient("unix:///tmp/unused.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realCli.Close()
+	if ht, ok := realCli.http.Transport.(*http.Transport); !ok || ht.MaxIdleConns < 16 {
+		t.Errorf("expected MaxIdleConns >= 16, got %+v", realCli.http.Transport)
+	}
+}

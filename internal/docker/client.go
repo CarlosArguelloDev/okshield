@@ -19,6 +19,8 @@ type Client struct {
 	base     string
 }
 
+const maxJSONResponseBytes = 16 << 20 // 16 MiB cap against runaway daemon responses
+
 // NewClient builds a client for a DOCKER_HOST-style address ("" = default).
 // No connection is made until the first request.
 func NewClient(host string) (*Client, error) {
@@ -26,7 +28,10 @@ func NewClient(host string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	var d net.Dialer
+	d := net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			switch ep.Scheme {
@@ -38,9 +43,8 @@ func NewClient(host string) (*Client, error) {
 				return d.DialContext(ctx, "tcp", ep.Addr)
 			}
 		},
-		// Keep the pool tiny: one TUI, a handful of concurrent requests.
-		MaxIdleConns:        2,
-		MaxIdleConnsPerHost: 2,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     30 * time.Second,
 		DisableCompression:  true,
 	}
@@ -81,7 +85,7 @@ func (c *Client) do(ctx context.Context, path string) (io.ReadCloser, error) {
 	return c.doRequest(ctx, http.MethodGet, path, nil)
 }
 
-func (c *Client) doRequest(ctx context.Context, method, path string, reqBody io.Reader) (io.ReadCloser, error) {
+func (c *Client) doRequestResp(ctx context.Context, method, path string, reqBody io.Reader) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reqBody)
 	if err != nil {
 		return nil, err
@@ -100,6 +104,14 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody io.
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body)
 		return nil, &APIError{Status: resp.StatusCode, Message: body.Message}
+	}
+	return resp, nil
+}
+
+func (c *Client) doRequest(ctx context.Context, method, path string, reqBody io.Reader) (io.ReadCloser, error) {
+	resp, err := c.doRequestResp(ctx, method, path, reqBody)
+	if err != nil {
+		return nil, err
 	}
 	return resp.Body, nil
 }
@@ -120,7 +132,7 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 		return err
 	}
 	defer body.Close()
-	if err := json.NewDecoder(body).Decode(out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(body, maxJSONResponseBytes)).Decode(out); err != nil {
 		return fmt.Errorf("docker: decode %s: %w", path, err)
 	}
 	return nil
