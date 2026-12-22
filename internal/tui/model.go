@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/progress"
@@ -15,8 +16,14 @@ import (
 	"github.com/CarlosArguelloDev/okshield/internal/summarizer"
 )
 
+var zoneInitOnce sync.Once
+
+func initZone() {
+	zoneInitOnce.Do(zone.NewGlobal)
+}
+
 func init() {
-	zone.NewGlobal()
+	initZone()
 }
 
 // View is the infrastructure resource shown in the sidebar.

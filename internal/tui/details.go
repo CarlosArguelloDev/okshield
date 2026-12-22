@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -103,6 +104,13 @@ func (m Model) renderMetrics(bodyRows int) string {
 		memHist = []float64{m.stats.MemPercent}
 	}
 
+	cpuCap := 100.0
+	if m.detail.ID == target.ID && m.detail.NanoCPUs > 0 {
+		cpuCap = (float64(m.detail.NanoCPUs) / 1e9) * 100.0
+	} else if m.stats.OnlineCPUs > 0 {
+		cpuCap = float64(m.stats.OnlineCPUs) * 100.0
+	}
+
 	var activeSeries []float64
 	maxVal := 100.0
 	chartStyle := s.Title
@@ -120,6 +128,8 @@ func (m Model) renderMetrics(bodyRows int) string {
 		chartStyle = s.Warn
 	default:
 		activeSeries = cpuHist
+		peak := maxSeriesVal(cpuHist, cpuCap)
+		maxVal = max(cpuCap, math.Ceil(peak/100.0)*100.0)
 		chartStyle = s.Title
 	}
 
@@ -150,8 +160,10 @@ func (m Model) renderMetrics(bodyRows int) string {
 	}
 	xAxis := strings.Repeat(" ", 10) + "└" + strings.Repeat("─", chartW)
 	b.WriteString(s.Muted.Render(xAxis) + "\n")
-	timeSpan := max(2, chartW-4-len(tr.MetricsNow))
-	b.WriteString(s.Muted.Render(strings.Repeat(" ", 10)+"-60s"+strings.Repeat(" ", timeSpan)+tr.MetricsNow) + "\n\n")
+	spanSec := max(1, int(time.Duration(chartW)*metricsInterval/time.Second))
+	spanLabel := fmt.Sprintf("-%ds", spanSec)
+	timeSpan := max(2, chartW-len(spanLabel)-len(tr.MetricsNow))
+	b.WriteString(s.Muted.Render(strings.Repeat(" ", 10)+spanLabel+strings.Repeat(" ", timeSpan)+tr.MetricsNow) + "\n\n")
 
 	memLim := m.stats.MemLimit
 	if memLim == 0 && m.detail.ID == target.ID && m.detail.MemoryLimit > 0 {
@@ -160,9 +172,9 @@ func (m Model) renderMetrics(bodyRows int) string {
 
 	k := kv{b: &b, s: s}
 	k.row(metricCursor(m.metricKind == MetricCPU, "CPU Usage"), fmt.Sprintf("%s %5.1f%%  %s  %s",
-		m.cpuBar.ViewAs(clamp01(m.stats.CPUPercent/100.0)),
+		m.cpuBar.ViewAs(clamp01(m.stats.CPUPercent/cpuCap)),
 		m.stats.CPUPercent,
-		s.Title.Render(BrailleSparkline(cpuHist, 16, 100.0)),
+		s.Title.Render(BrailleSparkline(cpuHist, 16, maxVal)),
 		s.Muted.Render(fmt.Sprintf("throt:%d", m.stats.Throttled)),
 	))
 	k.row(metricCursor(m.metricKind == MetricMem, "Memory Usage"), fmt.Sprintf("%s %s / %s (%4.1f%%)  %s",
@@ -392,7 +404,11 @@ func (m Model) imageDetails(k kv, img docker.Image) {
 	}
 	found := false
 	for _, c := range m.containers {
-		if tagSet[c.Image] || c.Image == img.ID || c.Image == img.ShortID() {
+		if (c.ImageID != "" && c.ImageID == img.ID) ||
+			tagSet[c.Image] ||
+			tagSet[c.Image+":latest"] ||
+			c.Image == img.ID ||
+			c.Image == img.ShortID() {
 			k.row(c.Name, c.Status)
 			found = true
 		}

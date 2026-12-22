@@ -146,12 +146,14 @@ func (m Model) visibleClusters() []summarizer.LogCluster {
 	}
 	containers := m.pulse.Containers
 	if sel, ok := m.selectedContainer(); ok {
+		var matched []summarizer.ContainerPulse
 		for _, cp := range m.pulse.Containers {
-			if cp.Name == sel.Name {
-				containers = []summarizer.ContainerPulse{cp}
+			if (cp.ID != "" && cp.ID == sel.ID) || cp.Name == sel.Name {
+				matched = []summarizer.ContainerPulse{cp}
 				break
 			}
 		}
+		containers = matched
 	}
 	var out []summarizer.LogCluster
 	for _, cp := range containers {

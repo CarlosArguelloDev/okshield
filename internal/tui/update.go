@@ -101,8 +101,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clipboardCopiedMsg:
 		m.toastSeq++
 		seq := m.toastSeq
-		m.toast = "✓ Copied: " + truncate(msg.label, 32)
-		m.flashBtn = msg.btnID
+		if msg.err != nil {
+			m.toast = IconClose + " copy failed: " + truncate(msg.err.Error(), 28)
+			m.flashBtn = ""
+		} else {
+			m.toast = "✓ Copied: " + truncate(msg.label, 32)
+			m.flashBtn = msg.btnID
+		}
 		m.status = m.toast
 		return m, tea.Tick(toastDuration, func(time.Time) tea.Msg {
 			return clipboardClearMsg{seq: seq}
@@ -343,7 +348,7 @@ func (m Model) maxMainScroll() int {
 	if m.height < 20 {
 		botH = max(5, m.height/3)
 	}
-	bodyRows := max(1, max(6, m.height-botH)-4)
+	bodyRows := max(1, max(6, m.height-botH-statusH)-4)
 	_, _, inspectorW := m.topColumnWidths()
 	body := m.inspectorBody(bodyRows)
 	if m.tab != TabMetrics {

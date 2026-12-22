@@ -13,11 +13,15 @@ import (
 	"github.com/mattn/go-isatty"
 )
 
-const toastDuration = 1500 * time.Millisecond
+const (
+	toastDuration = 1500 * time.Millisecond
+	maxOSC52Bytes = 75000
+)
 
 type clipboardCopiedMsg struct {
 	label string
 	btnID string
+	err   error
 }
 
 type clipboardClearMsg struct {
@@ -34,15 +38,50 @@ func formatOSC52(text string) string {
 	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x07"
 }
 
+func formatOSC52ForEnv(text string, inTmux, inScreen bool) string {
+	osc := formatOSC52(text)
+	switch {
+	case inTmux:
+		return "\x1bPtmux;" + strings.ReplaceAll(osc, "\x1b", "\x1b\x1b") + "\x1b\\"
+	case inScreen:
+		return "\x1bP" + osc + "\x1b\\"
+	default:
+		return osc
+	}
+}
+
+func writeOSC52(text string) bool {
+	if len(text) > maxOSC52Bytes {
+		return false
+	}
+	inTmux := os.Getenv("TMUX") != ""
+	inScreen := strings.HasPrefix(os.Getenv("TERM"), "screen") && !inTmux
+	seq := formatOSC52ForEnv(text, inTmux, inScreen)
+
+	if tty, err := os.OpenFile("/dev/tty", os.O_WRONLY, 0); err == nil {
+		_, werr := tty.WriteString(seq)
+		_ = tty.Close()
+		if werr == nil {
+			return true
+		}
+	}
+	if isatty.IsTerminal(os.Stderr.Fd()) || isatty.IsCygwinTerminal(os.Stderr.Fd()) {
+		_, werr := os.Stderr.WriteString(seq)
+		return werr == nil
+	}
+	return false
+}
+
 func copyToClipboard(text, label, btnID string) tea.Cmd {
 	if text == "" {
 		return nil
 	}
 	return func() tea.Msg {
-		if isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd()) {
-			_, _ = os.Stdout.WriteString(formatOSC52(text))
+		oscOK := writeOSC52(text)
+		err := clipboard.WriteAll(text)
+		if err != nil && !oscOK {
+			return clipboardCopiedMsg{label: label, btnID: btnID, err: err}
 		}
-		_ = clipboard.WriteAll(text)
 		return clipboardCopiedMsg{label: label, btnID: btnID}
 	}
 }

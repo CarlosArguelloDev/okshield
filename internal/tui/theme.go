@@ -276,11 +276,16 @@ func wrapBody(body string, contentW int) string {
 	}
 	lines := strings.Split(body, "\n")
 	out := make([]string, 0, len(lines))
-	style := lipgloss.NewStyle().Width(contentW)
+	var style lipgloss.Style
+	styleReady := false
 	for _, line := range lines {
 		if lipgloss.Width(line) <= contentW {
 			out = append(out, line)
 			continue
+		}
+		if !styleReady {
+			style = lipgloss.NewStyle().Width(contentW)
+			styleReady = true
 		}
 		for _, wl := range strings.Split(style.Render(line), "\n") {
 			out = append(out, strings.TrimRight(wl, " "))

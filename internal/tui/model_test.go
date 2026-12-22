@@ -629,3 +629,80 @@ func TestRecordMetricsEviction(t *testing.T) {
 		t.Errorf("new container sample missing")
 	}
 }
+
+func TestStatusBarAndNarrowLayoutAndFixes(t *testing.T) {
+	// 1. Status bar displays errors visibly.
+	m := sized(t)
+	m.status = "docker: permission denied"
+	if !strings.Contains(m.View(), "permission denied") {
+		t.Errorf("expected status bar to display error message")
+	}
+
+	// 2. OSC52 tmux/screen passthrough formatting.
+	tmuxSeq := formatOSC52ForEnv("hi", true, false)
+	if !strings.HasPrefix(tmuxSeq, "\x1bPtmux;\x1b\x1b]52;c;") || !strings.HasSuffix(tmuxSeq, "\x1b\\") {
+		t.Errorf("unexpected tmux OSC52 sequence: %q", tmuxSeq)
+	}
+	screenSeq := formatOSC52ForEnv("hi", false, true)
+	if !strings.HasPrefix(screenSeq, "\x1bP\x1b]52;c;") || !strings.HasSuffix(screenSeq, "\x1b\\") {
+		t.Errorf("unexpected screen OSC52 sequence: %q", screenSeq)
+	}
+
+	// 3. truncate honors visual width for wide characters/emoji.
+	tr := truncate("🐳🐳🐳🐳🐳", 5)
+	if w := lipgloss.Width(tr); w > 5 {
+		t.Errorf("truncate wide emoji width = %d > 5 (%q)", w, tr)
+	}
+
+	// 4. imageDetails matches by ImageID and implicit :latest.
+	m.view = ViewImages
+	m.containers = []docker.Container{
+		{ID: "c1", Name: "web", Image: "nginx", ImageID: "sha256:abc123", Status: "Up 1m"},
+	}
+	m.images = []docker.Image{{ID: "sha256:abc123", RepoTags: []string{"nginx:latest"}}}
+	m.cursor = 0
+	var b strings.Builder
+	m.imageDetails(kv{b: &b, s: m.styles}, m.images[0])
+	if !strings.Contains(b.String(), "web") {
+		t.Errorf("imageDetails failed to match container by ImageID/:latest: %s", b.String())
+	}
+
+	// 5. visibleClusters returns empty when selected container is not in pulse report.
+	m.view = ViewContainers
+	m.tab = TabSummary
+	m.cursor = 1
+	m.hasPulse = true
+	m.pulse = summarizer.Report{
+		Containers: []summarizer.ContainerPulse{
+			{ID: "other", Name: "other", Healthy: false, Anomalies: []string{"a1", "a2", "a3"},
+				TopClusters: []summarizer.LogCluster{{Severity: summarizer.SevError, Template: "boom", Count: 1}}},
+		},
+	}
+	if got := m.visibleClusters(); len(got) != 0 {
+		t.Errorf("expected no visible clusters for unmatched container, got %+v", got)
+	}
+
+	// 6. renderProcessesBox footer counts unhealthy containers, not anomalies.
+	pbox := m.renderProcessesBox(60, 8)
+	if !strings.Contains(pbox, "1/1 unhealthy") {
+		t.Errorf("expected '1/1 unhealthy' in Processes box footer, got:\n%s", pbox)
+	}
+
+	// 7. Narrow terminal (60x18) layout & help overlay fit within width/height.
+	nm, _ := New(Options{}).Update(tea.WindowSizeMsg{Width: 60, Height: 18})
+	nmodel := nm.(Model)
+	nview := nmodel.View()
+	if h := lipgloss.Height(nview); h > 18 {
+		t.Errorf("narrow view height %d > 18", h)
+	}
+	nmodel.showHelp = true
+	hview := nmodel.View()
+	if h := lipgloss.Height(hview); h > 18 {
+		t.Errorf("narrow help height %d > 18", h)
+	}
+	for i, line := range strings.Split(hview, "\n") {
+		if w := lipgloss.Width(line); w > 60 {
+			t.Errorf("narrow help line %d width %d > 60: %q", i, w, line)
+		}
+	}
+}

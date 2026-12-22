@@ -10,7 +10,8 @@ import (
 
 const (
 	minSidebarW = 22
-	bottomH     = 8
+	bottomH     = 7
+	statusH     = 1
 
 	zonePaneSidebar   = "pane-sidebar"
 	zonePaneBrowser   = "pane-browser"
@@ -21,7 +22,8 @@ const (
 
 // View renders the whole screen in a Superfile-inspired multi-pane layout:
 // Top row:    [Sidebar] [Resource Browser] [Active Inspector/Analysis Pane]
-// Bottom row: [Processes / Pulse] [Metadata] [Command / Telemetry]
+// Bottom row: [Processes / Pulse] [Actions]
+// Footer:     [Live status bar + compact hints]
 func (m Model) View() string {
 	if m.width == 0 || m.height == 0 {
 		return m.tr().Starting
@@ -34,12 +36,48 @@ func (m Model) View() string {
 	if m.height < 20 {
 		botH = max(5, m.height/3)
 	}
-	topH := max(6, m.height-botH)
+	topH := max(6, m.height-botH-statusH)
 
 	return zone.Scan(lipgloss.JoinVertical(lipgloss.Left,
 		m.renderTopRow(topH),
 		m.renderBottomRow(botH),
+		m.renderStatusBar(m.width),
 	))
+}
+
+func (m Model) renderStatusBar(w int) string {
+	s := m.styles
+	st := m.status
+	if st == "" {
+		st = "ready"
+	}
+	stStyle := s.Muted
+	lower := strings.ToLower(st)
+	switch {
+	case strings.Contains(lower, "error") || strings.Contains(lower, "unavailable") || strings.Contains(lower, "failed") || strings.HasPrefix(st, IconClose):
+		stStyle = s.Err
+	case strings.Contains(lower, "partial") || strings.Contains(lower, "warn") || strings.Contains(lower, "confirm") || strings.Contains(lower, "unknown"):
+		stStyle = s.Warn
+	case strings.HasPrefix(st, IconCheck) || strings.Contains(lower, "connected") || strings.Contains(lower, "ready"):
+		stStyle = s.OK
+	}
+
+	hint := ""
+	if w >= 64 {
+		hint = "? pulse · / cmd · q quit"
+	}
+	hintW := lipgloss.Width(hint)
+	availLeft := max(4, w-2)
+	if hintW > 0 {
+		availLeft = max(4, w-hintW-4)
+	}
+	leftPlain := truncate(st, availLeft)
+	left := stStyle.Render(leftPlain)
+	if hint == "" {
+		return " " + left
+	}
+	gap := max(1, w-lipgloss.Width(leftPlain)-hintW-2)
+	return " " + left + strings.Repeat(" ", gap) + s.Muted.Render(hint) + " "
 }
 
 func (m Model) topColumnWidths() (sideW, browserW, inspectorW int) {
@@ -241,7 +279,7 @@ func (m Model) inspectorBody(bodyRows int) string {
 func (m Model) renderProcessesBox(w, h int) string {
 	s := m.styles
 	var b strings.Builder
-	anomalies := 0
+	unhealthy := 0
 	if m.hasPulse && len(m.pulse.Containers) > 0 {
 		fmt.Fprintf(&b, "%s %d ok  %s %d warn  %s %d err\n",
 			s.StatusGlyph(HealthOK), m.pulse.Running,
@@ -249,17 +287,18 @@ func (m Model) renderProcessesBox(w, h int) string {
 			s.StatusGlyph(HealthError), m.pulse.Failed,
 		)
 		for _, cp := range m.pulse.Containers {
+			if !cp.Healthy {
+				unhealthy++
+			}
 			for _, a := range cp.Anomalies {
-				anomalies++
 				fmt.Fprintf(&b, "%s %s: %s\n", s.StatusGlyph(HealthError), s.Selected.Render(cp.Name), s.Text.Render(a))
 			}
 			if !cp.Healthy && len(cp.Anomalies) == 0 && cp.ErrorCount > 0 {
-				anomalies++
 				fmt.Fprintf(&b, "%s %s: %d error logs\n", s.StatusGlyph(HealthDegraded), s.Selected.Render(cp.Name), cp.ErrorCount)
 			}
 		}
 	}
-	if anomalies == 0 && b.Len() == 0 {
+	if unhealthy == 0 && b.Len() == 0 {
 		b.WriteString(s.StatusBadge(HealthOK, GlyphOK) + " " + s.Muted.Render(m.tr().NoAnomalies))
 	}
 	bodyRows := max(1, h-2)
@@ -275,7 +314,7 @@ func (m Model) renderProcessesBox(w, h int) string {
 		BorderColor: borderColor,
 		TopTitle:    "Processes",
 		Body:        scrollLines(wrapped, m.procScroll, bodyRows),
-		FootBadges:  []string{fmt.Sprintf("%d/%d", anomalies, len(m.containers))},
+		FootBadges:  []string{fmt.Sprintf("%d/%d unhealthy", unhealthy, len(m.containers))},
 	})
 }
 
@@ -373,32 +412,56 @@ func (m Model) listRow(i int) (string, string) {
 	}
 }
 
-// truncate shortens plain text to at most w runes, adding an ellipsis.
+// truncate shortens plain text to at most w visual terminal columns, adding an ellipsis.
 func truncate(str string, w int) string {
+	if w <= 0 {
+		return ""
+	}
 	if lipgloss.Width(str) <= w {
 		return str
 	}
-	r := []rune(str)
-	if w <= 1 || len(r) <= 1 {
+	if w == 1 {
 		return "…"
 	}
-	return string(r[:min(len(r), w-1)]) + "…"
+	target := w - 1
+	used := 0
+	var b strings.Builder
+	for _, r := range str {
+		rw := lipgloss.Width(string(r))
+		if used+rw > target {
+			break
+		}
+		b.WriteRune(r)
+		used += rw
+	}
+	b.WriteRune('…')
+	return b.String()
 }
 
 func (m Model) renderHelp() string {
 	s := m.styles
 	tr := m.tr()
+	modalW := min(62, max(24, m.width-10))
+	compact := m.height < 22
 	var b strings.Builder
 
-	b.WriteString(s.Title.Render(tr.HelpTitle))
-	b.WriteString("\n\n")
-
-	if m.focus == FocusCommand {
-		b.WriteString(s.Key.Render(tr.HelpPromptLabel) + m.input.View())
+	b.WriteString(s.Title.Render(truncate(tr.HelpTitle, modalW)))
+	if compact {
+		b.WriteByte('\n')
+	} else {
 		b.WriteString("\n\n")
 	}
 
-	b.WriteString(m.sectionDivider(tr.HelpAvailTitle, 62) + "\n")
+	if m.focus == FocusCommand {
+		b.WriteString(s.Key.Render(tr.HelpPromptLabel) + m.input.View())
+		if compact {
+			b.WriteByte('\n')
+		} else {
+			b.WriteString("\n\n")
+		}
+	}
+
+	b.WriteString(m.sectionDivider(tr.HelpAvailTitle, modalW) + "\n")
 	matches := Suggest(m.input.Value())
 	matchSet := make(map[string]bool, len(matches))
 	for _, u := range matches {
@@ -416,9 +479,15 @@ func (m Model) renderHelp() string {
 		}
 		avail = append(avail, zone.Mark("cmd-"+c.Names[0], item))
 	}
-	b.WriteString("  " + strings.Join(avail, s.Muted.Render("  ·  ")) + "\n\n")
+	b.WriteString(wrapBody("  "+strings.Join(avail, s.Muted.Render("  ·  ")), modalW) + "\n")
+	if !compact {
+		b.WriteByte('\n')
+	}
 
-	b.WriteString(m.sectionDivider(tr.HelpDescTitle, 62) + "\n")
+	b.WriteString(m.sectionDivider(tr.HelpDescTitle, modalW) + "\n")
+	usageW := min(22, max(12, modalW/3))
+	keyW := 7
+	sumW := max(8, modalW-usageW-keyW-6)
 	for _, c := range commandTable {
 		key := c.Key
 		if key == "" {
@@ -429,17 +498,29 @@ func (m Model) renderHelp() string {
 			usageStyle = s.Muted
 		}
 		fmt.Fprintf(&b, "  %s  %s  %s\n",
-			usageStyle.Render(fmt.Sprintf("%-22s", c.Usage)),
-			s.Warn.Render(fmt.Sprintf("%-7s", key)),
-			s.Text.Render(c.Summary))
+			usageStyle.Render(fmt.Sprintf("%-*s", usageW, truncate(c.Usage, usageW))),
+			s.Warn.Render(fmt.Sprintf("%-*s", keyW, key)),
+			s.Text.Render(truncate(c.Summary, sumW)))
 	}
-	b.WriteString("\n")
+	if !compact {
+		b.WriteByte('\n')
+	}
 	if m.focus == FocusCommand {
-		b.WriteString(s.Muted.Render(tr.HelpFooterCmd))
+		b.WriteString(s.Muted.Render(truncate(tr.HelpFooterCmd, modalW)))
 	} else {
-		b.WriteString(s.Muted.Render(tr.HelpFooterAny))
+		b.WriteString(s.Muted.Render(truncate(tr.HelpFooterAny, modalW)))
 	}
-	return s.Overlay.Render(b.String())
+	overlayStyle := s.Overlay
+	maxBodyRows := max(1, m.height-4)
+	if compact {
+		overlayStyle = s.Overlay.Padding(0, 1)
+		maxBodyRows = max(1, m.height-2)
+	}
+	contentLines := strings.Split(b.String(), "\n")
+	if len(contentLines) > maxBodyRows {
+		contentLines = contentLines[:maxBodyRows]
+	}
+	return overlayStyle.Render(strings.Join(contentLines, "\n"))
 }
 
 // humanBytes formats a byte count compactly (e.g. "4.2MB").
