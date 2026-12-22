@@ -229,3 +229,151 @@ func demuxLines(r io.Reader, maxLines int, mode muxMode) ([]string, error) {
 	}
 	return lines, nil
 }
+
+// LogEntry represents one sanitized log line tagged with its Docker stream ID
+// (1 = stdout, 2 = stderr, 0 = unknown).
+type LogEntry struct {
+	Stream byte
+	Line   string
+}
+
+// StreamLogs follows a container's logs (follow=1), preserving stdout/stderr
+// stream IDs for multiplexed responses and sanitizing ANSI/control sequences.
+func (c *Client) StreamLogs(ctx context.Context, idOrName string, tail int, timestamps bool, out chan<- LogEntry) error {
+	if tail <= 0 || tail > MaxLogLines {
+		tail = MaxLogLines
+	}
+	path := fmt.Sprintf("/containers/%s/logs?stdout=1&stderr=1&follow=1&tail=%s",
+		url.PathEscape(idOrName), strconv.Itoa(tail))
+	if timestamps {
+		path += "&timestamps=1"
+	}
+	resp, err := c.doRequestResp(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
+	defer stop()
+	defer resp.Body.Close()
+
+	mode := muxModeFromContentType(resp.Header.Get("Content-Type"))
+	br := bufio.NewReaderSize(resp.Body, 8192)
+	isMux := mode == muxYes
+	if mode == muxAuto {
+		peek, err := br.Peek(8)
+		if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if len(peek) == 0 {
+				return nil
+			}
+		}
+		isMux = len(peek) == 8 && (peek[0] <= 2) && peek[1] == 0 && peek[2] == 0 && peek[3] == 0
+	}
+
+	emit := func(stream byte, raw string) error {
+		line := strings.TrimRight(raw, "\r")
+		if line == "" {
+			return nil
+		}
+		line = SanitizeLine(line)
+		if line == "" {
+			return nil
+		}
+		select {
+		case out <- LogEntry{Stream: stream, Line: line}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	if !isMux {
+		scanner := bufio.NewScanner(br)
+		scanner.Buffer(make([]byte, 0, 4096), 64*1024)
+		for scanner.Scan() {
+			if err := emit(1, scanner.Text()); err != nil {
+				return err
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return scanner.Err()
+	}
+
+	var hdr [8]byte
+	var buf []byte
+	var rem [3]string
+	for {
+		_, err := io.ReadFull(br, hdr[:])
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				for s := byte(0); s < 3; s++ {
+					if rem[s] != "" {
+						_ = emit(s, rem[s])
+						rem[s] = ""
+					}
+				}
+				return nil
+			}
+			return fmt.Errorf("docker: log stream %s: %w", idOrName, err)
+		}
+		stream := hdr[0]
+		if stream > 2 {
+			stream = 1
+		}
+		sz := int64(binary.BigEndian.Uint32(hdr[4:8]))
+		if sz <= 0 {
+			continue
+		}
+		readSz := min(sz, maxFrameRead)
+		if cap(buf) < int(readSz) {
+			buf = make([]byte, readSz)
+		} else {
+			buf = buf[:readSz]
+		}
+		n, err := io.ReadFull(br, buf)
+		if n > 0 {
+			chunk := rem[stream] + strings.ReplaceAll(string(buf[:n]), "\r\n", "\n")
+			parts := strings.Split(chunk, "\n")
+			for i := 0; i < len(parts)-1; i++ {
+				if eerr := emit(stream, parts[i]); eerr != nil {
+					return eerr
+				}
+			}
+			tailPart := parts[len(parts)-1]
+			if len(tailPart) > 16*1024 {
+				if eerr := emit(stream, tailPart); eerr != nil {
+					return eerr
+				}
+				tailPart = ""
+			}
+			rem[stream] = tailPart
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return nil
+		}
+		if sz > readSz {
+			if rem[stream] != "" {
+				if eerr := emit(stream, rem[stream]); eerr != nil {
+					return eerr
+				}
+				rem[stream] = ""
+			}
+			if _, derr := io.CopyN(io.Discard, br, sz-readSz); derr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return nil
+			}
+		}
+	}
+}

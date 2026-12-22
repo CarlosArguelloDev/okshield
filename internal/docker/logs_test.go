@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func muxFrame(stream byte, payload string) []byte {
@@ -124,4 +126,86 @@ func TestSanitizeLineAndContentType(t *testing.T) {
 	if len(got) != 1 || got[0] != "hello" {
 		t.Errorf("raw-stream with mux-like prefix got %q, want [hello]", got)
 	}
+}
+
+func TestStreamLogsMuxAndRawCancel(t *testing.T) {
+	// 1. Multiplexed stream preserving stdout/stderr, ANSI stripping, and partial line assembly.
+	pr, pw := io.Pipe()
+	c, err := NewClient("tcp://fake:2375")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = streamRoundTripper{func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("follow") != "1" || r.URL.Query().Get("timestamps") != "1" {
+			t.Errorf("unexpected stream logs query: %s", r.URL.RawQuery)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/vnd.docker.multiplexed-stream"}},
+			Body:       pr,
+		}, nil
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan LogEntry, 8)
+	done := make(chan error, 1)
+	go func() { done <- c.StreamLogs(ctx, "api", 50, true, ch) }()
+
+	go func() {
+		_, _ = pw.Write(muxFrame(1, "hel"))
+		_, _ = pw.Write(muxFrame(1, "lo\n"))
+		_, _ = pw.Write(muxFrame(2, "\x1b[31mboom\x1b[0m\n"))
+	}()
+
+	e1 := <-ch
+	e2 := <-ch
+	if e1.Stream != 1 || e1.Line != "hello" {
+		t.Errorf("e1 = %+v, want stdout hello", e1)
+	}
+	if e2.Stream != 2 || e2.Line != "boom" {
+		t.Errorf("e2 = %+v, want stderr boom", e2)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("StreamLogs mux did not unblock promptly after cancel")
+	}
+	_ = pw.Close()
+
+	// 2. Raw TTY stream with cancellation.
+	pr2, pw2 := io.Pipe()
+	c.http.Transport = streamRoundTripper{func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/vnd.docker.raw-stream"}},
+			Body:       pr2,
+		}, nil
+	}}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	ch2 := make(chan LogEntry, 4)
+	done2 := make(chan error, 1)
+	go func() { done2 <- c.StreamLogs(ctx2, "tty", 10, false, ch2) }()
+	go func() { _, _ = pw2.Write([]byte("\x1b[32mraw-ok\x1b[0m\n")) }()
+
+	re := <-ch2
+	if re.Stream != 1 || re.Line != "raw-ok" {
+		t.Errorf("raw entry = %+v", re)
+	}
+	cancel2()
+	select {
+	case err := <-done2:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled on raw stream, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("StreamLogs raw did not unblock promptly after cancel")
+	}
+	_ = pw2.Close()
 }

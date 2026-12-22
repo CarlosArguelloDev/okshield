@@ -2,6 +2,10 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 )
 
@@ -68,6 +72,39 @@ func (c *Client) ContainerStats(ctx context.Context, idOrName string) (Stats, er
 		return Stats{}, err
 	}
 	return computeStats(raw), nil
+}
+
+// StreamStats streams live resource snapshots (stream=true) until ctx is
+// cancelled or the stream ends. Closing resp.Body via context.AfterFunc ensures
+// blocked reads unblock promptly.
+func (c *Client) StreamStats(ctx context.Context, idOrName string, out chan<- Stats) error {
+	path := "/containers/" + url.PathEscape(idOrName) + "/stats?stream=true"
+	resp, err := c.doRequestResp(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
+	defer stop()
+	defer resp.Body.Close()
+
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var raw apiStats
+		if err := dec.Decode(&raw); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err == io.EOF {
+				return nil
+			}
+			return fmt.Errorf("docker: stats stream %s: %w", idOrName, err)
+		}
+		select {
+		case out <- computeStats(raw):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func computeStats(r apiStats) Stats {
