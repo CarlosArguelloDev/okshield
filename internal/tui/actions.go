@@ -10,9 +10,15 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	zone "github.com/lrstanley/bubblezone"
+
+	"github.com/CarlosArguelloDev/okshield/internal/docker"
 )
 
-const actionTimeout = 10 * time.Second
+const (
+	defaultActionTimeout = 15 * time.Second
+	stopRestartTimeout   = 25 * time.Second
+	pullImageTimeout     = 5 * time.Minute
+)
 
 type actionSpec struct {
 	id           string
@@ -21,63 +27,105 @@ type actionSpec struct {
 	destructive  bool
 }
 
+func (m Model) networkContainers(n docker.Network) []docker.Container {
+	var out []docker.Container
+	for _, c := range m.containers {
+		for _, a := range c.Networks {
+			if a.Network == n.Name {
+				out = append(out, c)
+				break
+			}
+		}
+	}
+	return out
+}
+
 func (m Model) contextActions() (title string, specs []actionSpec) {
+	readOnlyOnly := func(all []actionSpec) []actionSpec {
+		if !m.readOnly {
+			return all
+		}
+		var safe []actionSpec
+		for _, sp := range all {
+			if sp.id == "act-inspect" || sp.id == "act-whatsup" {
+				safe = append(safe, sp)
+			}
+		}
+		return safe
+	}
+
 	switch m.view {
 	case ViewNetworks:
 		if m.cursor >= 0 && m.cursor < len(m.networks) {
 			n := m.networks[m.cursor]
-			return "Actions · " + n.Name, []actionSpec{
-				{id: "act-inspect", label: "[ " + IconInspect + " Inspect ]"},
-				{id: "act-disconnect", label: "[ " + IconDisconnect + " Disconnect ]"},
-				{id: "act-prune-net", label: "[ " + IconTrash + " Prune Unused ]", confirmLabel: "Prune Unused", destructive: true},
+			attached := m.networkContainers(n)
+			confirmLbl := "Disconnect from " + n.Name
+			if len(attached) > 0 {
+				idx := m.disconnectIdx % len(attached)
+				if idx < 0 {
+					idx = 0
+				}
+				confirmLbl = "Disconnect " + attached[idx].Name + " from " + n.Name
 			}
+			return "Actions · " + n.Name, readOnlyOnly([]actionSpec{
+				{id: "act-inspect", label: "[ " + IconInspect + " Inspect ]"},
+				{id: "act-disconnect", label: "[ " + IconDisconnect + " Disconnect ]", confirmLabel: confirmLbl, destructive: true},
+				{id: "act-prune-net", label: "[ " + IconTrash + " Prune Unused ]", confirmLabel: "Prune Unused", destructive: true},
+			})
 		}
 		return "Actions", nil
 
 	case ViewVolumes:
 		if m.cursor >= 0 && m.cursor < len(m.volumes) {
 			v := m.volumes[m.cursor]
-			return "Actions · " + v.Name, []actionSpec{
+			return "Actions · " + v.Name, readOnlyOnly([]actionSpec{
 				{id: "act-inspect", label: "[ " + IconInspect + " Inspect ]"},
 				{id: "act-remove-vol", label: "[ " + IconTrash + " Remove ]", confirmLabel: "Remove " + v.Name, destructive: true},
-			}
+				{id: "act-prune-vol", label: "[ " + IconTrash + " Prune Unused ]", confirmLabel: "Prune Unused Volumes", destructive: true},
+			})
 		}
 		return "Actions", nil
 
 	case ViewImages:
 		if m.cursor >= 0 && m.cursor < len(m.images) {
 			img := m.images[m.cursor]
-			return "Actions · " + img.DisplayName(), []actionSpec{
+			return "Actions · " + img.DisplayName(), readOnlyOnly([]actionSpec{
 				{id: "act-pull-img", label: "[ " + IconDownload + " Pull Latest ]"},
 				{id: "act-inspect", label: "[ " + IconInspect + " Inspect ]"},
 				{id: "act-remove-img", label: "[ " + IconTrash + " Remove ]", confirmLabel: "Remove " + img.DisplayName(), destructive: true},
-			}
+				{id: "act-prune-img", label: "[ " + IconTrash + " Prune Unused ]", confirmLabel: "Prune Dangling Images", destructive: true},
+			})
 		}
 		return "Actions", nil
 
 	default:
 		if c, ok := m.selectedContainer(); ok {
 			title = "Actions · " + c.Name
+			rmLabel := "Rm " + c.Name
+			if c.State == "running" || c.State == "paused" {
+				rmLabel = "Force Rm running " + c.Name
+			}
 			switch c.State {
 			case "running":
-				return title, []actionSpec{
+				return title, readOnlyOnly([]actionSpec{
 					{id: "act-restart", label: "[ " + IconRestart + " Restart ]"},
 					{id: "act-stop", label: "[ " + IconStop + " Stop ]"},
 					{id: "act-pause", label: "[ " + IconPause + " Pause ]"},
+					{id: "act-kill", label: "[ " + IconClose + " Kill ]", confirmLabel: "Kill " + c.Name, destructive: true},
 					{id: "act-shell", label: "[ " + IconShell + " Shell ]"},
-					{id: "act-rm", label: "[ " + IconTrash + " Rm ]", confirmLabel: "Rm " + c.Name, destructive: true},
-				}
+					{id: "act-rm", label: "[ " + IconTrash + " Rm ]", confirmLabel: rmLabel, destructive: true},
+				})
 			case "paused":
-				return title, []actionSpec{
+				return title, readOnlyOnly([]actionSpec{
 					{id: "act-unpause", label: "[ " + IconPlay + " Unpause ]"},
 					{id: "act-stop", label: "[ " + IconStop + " Stop ]"},
-					{id: "act-rm", label: "[ " + IconTrash + " Rm ]", confirmLabel: "Rm " + c.Name, destructive: true},
-				}
+					{id: "act-rm", label: "[ " + IconTrash + " Rm ]", confirmLabel: rmLabel, destructive: true},
+				})
 			default:
-				return title, []actionSpec{
+				return title, readOnlyOnly([]actionSpec{
 					{id: "act-start", label: "[ " + IconPlay + " Start ]"},
-					{id: "act-rm", label: "[ " + IconTrash + " Rm ]", confirmLabel: "Rm " + c.Name, destructive: true},
-				}
+					{id: "act-rm", label: "[ " + IconTrash + " Rm ]", confirmLabel: rmLabel, destructive: true},
+				})
 			}
 		}
 		return "Actions", []actionSpec{
@@ -90,6 +138,9 @@ func (m Model) contextActions() (title string, specs []actionSpec) {
 func (m Model) renderActionsBox(w, h int) string {
 	s := m.styles
 	title, specs := m.contextActions()
+	if m.readOnly {
+		title += " [RO]"
+	}
 	title = truncate(title, max(7, w-6))
 
 	bodyRows := max(1, h-2)
@@ -98,22 +149,44 @@ func (m Model) renderActionsBox(w, h int) string {
 	var body string
 	switch {
 	case m.pendingConfirm != "":
-		confirmBtn := zone.Mark("act-confirm", s.StatusBadge(HealthError, " "+IconCheck+" Confirm "))
-		cancelBtn := zone.Mark("act-cancel", s.Key.Render("[ "+IconClose+" Cancel ]"))
-		body = s.Warn.Render("Confirm "+truncate(m.pendingLabel, max(8, contentW-10))+"?") + "\n\n" + confirmBtn + "  " + cancelBtn
+		prompt := "Confirm " + m.pendingLabel + "?"
+		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks && m.cursor >= 0 && m.cursor < len(m.networks) {
+			n := m.networks[m.cursor]
+			attached := m.networkContainers(n)
+			if len(attached) > 0 {
+				idx := m.disconnectIdx % len(attached)
+				if idx < 0 {
+					idx = 0
+				}
+				prompt = fmt.Sprintf("Disconnect %s from %s?", attached[idx].Name, n.Name)
+				if len(attached) > 1 {
+					prompt += fmt.Sprintf(" (%d/%d, ←/→ switch)", idx+1, len(attached))
+				}
+			}
+		}
+		confirmBtn := zone.Mark("act-confirm", s.StatusBadge(HealthError, " "+IconCheck+" [y/Enter] Confirm "))
+		cancelBtn := zone.Mark("act-cancel", s.Key.Render("[ "+IconClose+" [n/Esc] Cancel ]"))
+		body = s.Warn.Render(truncate(prompt, contentW)) + "\n\n" + confirmBtn + "  " + cancelBtn
 
 	case len(specs) == 0:
 		body = s.Muted.Render(m.tr().NoResource)
 
 	default:
+		curIdx := clampInt(m.actionCursor, 0, len(specs)-1)
 		var lines []string
 		var cur string
 		curW := 0
-		for _, sp := range specs {
+		for i, sp := range specs {
 			var styled string
 			switch {
 			case m.flashBtn == sp.id:
 				styled = s.StatusBadge(HealthOK, " "+IconCheck+" "+strings.Trim(sp.label, "[] "))
+			case m.focus == FocusMetadata && i == curIdx:
+				health := HealthInfo
+				if sp.destructive {
+					health = HealthError
+				}
+				styled = s.StatusBadge(health, " "+strings.Trim(sp.label, "[] ")+" ")
 			case sp.destructive:
 				styled = s.Err.Render(sp.label)
 			default:
@@ -153,6 +226,17 @@ func (m Model) renderActionsBox(w, h int) string {
 	})
 }
 
+func actionTimeoutFor(id string) time.Duration {
+	switch id {
+	case "act-stop", "act-restart":
+		return stopRestartTimeout
+	case "act-pull-img":
+		return pullImageTimeout
+	default:
+		return defaultActionTimeout
+	}
+}
+
 func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 	switch id {
 	case "act-inspect":
@@ -162,12 +246,33 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "act-whatsup":
 		return m.dispatch(Command{Kind: CmdWhatsup, Name: "whatsup"})
-	case "act-shell":
+	}
+
+	if m.readOnly {
+		err := fmt.Errorf("read-only mode enabled")
+		m.status = IconClose + " " + err.Error()
+		m.toast = m.status
+		return m, func() tea.Msg {
+			return dockerActionMsg{btnID: id, err: err}
+		}
+	}
+
+	if id == "act-shell" {
 		c, ok := m.selectedContainer()
 		if !ok {
 			return m, nil
 		}
-		cmd := exec.Command("docker", "exec", "-it", c.ID, "/bin/sh", "-c", "if command -v bash >/dev/null 2>&1; then exec bash; else exec /bin/sh; fi")
+		if _, err := exec.LookPath("docker"); err != nil {
+			return m, func() tea.Msg {
+				return dockerActionMsg{btnID: id, err: fmt.Errorf("docker CLI not found in PATH")}
+			}
+		}
+		args := []string{}
+		if m.dockerHost != "" {
+			args = append(args, "-H", m.dockerHost)
+		}
+		args = append(args, "exec", "-it", c.ID, "/bin/sh", "-c", "if command -v bash >/dev/null 2>&1; then exec bash; else exec /bin/sh; fi")
+		cmd := exec.Command("docker", args...)
 		return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
 			return dockerActionMsg{label: "shell exited", btnID: "act-shell", err: err}
 		})
@@ -180,13 +285,15 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	timeout := actionTimeoutFor(id)
 	switch id {
 	case "act-start", "act-stop", "act-restart", "act-pause", "act-unpause", "act-rm":
 		c, ok := m.selectedContainer()
 		if !ok {
 			return m, nil
 		}
-		return m, runDockerAction(m.ctx, id, func(ctx context.Context) (string, error) {
+		force := c.State == "running" || c.State == "paused"
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			switch id {
 			case "act-start":
 				return "Started " + c.Name, act.StartContainer(ctx, c.ID)
@@ -199,8 +306,23 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 			case "act-unpause":
 				return "Unpaused " + c.Name, act.UnpauseContainer(ctx, c.ID)
 			default:
-				return "Removed " + c.Name, act.RemoveContainer(ctx, c.ID, true)
+				return "Removed " + c.Name, act.RemoveContainer(ctx, c.ID, force)
 			}
+		})
+
+	case "act-kill":
+		c, ok := m.selectedContainer()
+		if !ok {
+			return m, nil
+		}
+		ext, ok := m.api.(ExtraActionAPI)
+		if !ok {
+			return m, func() tea.Msg {
+				return dockerActionMsg{btnID: id, err: fmt.Errorf("kill action unavailable")}
+			}
+		}
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
+			return "Killed " + c.Name, ext.KillContainer(ctx, c.ID)
 		})
 
 	case "act-disconnect":
@@ -208,29 +330,23 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		n := m.networks[m.cursor]
-		var targetID, targetName string
-		for _, c := range m.containers {
-			for _, a := range c.Networks {
-				if a.Network == n.Name {
-					targetID, targetName = c.ID, c.Name
-					break
-				}
-			}
-			if targetID != "" {
-				break
-			}
-		}
-		if targetID == "" {
+		attached := m.networkContainers(n)
+		if len(attached) == 0 {
 			return m, func() tea.Msg {
 				return dockerActionMsg{btnID: id, err: fmt.Errorf("no containers on %s", n.Name)}
 			}
 		}
-		return m, runDockerAction(m.ctx, id, func(ctx context.Context) (string, error) {
-			return "Disconnected " + targetName, act.DisconnectNetwork(ctx, n.ID, targetID)
+		idx := m.disconnectIdx % len(attached)
+		if idx < 0 {
+			idx = 0
+		}
+		target := attached[idx]
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
+			return "Disconnected " + target.Name, act.DisconnectNetwork(ctx, n.ID, target.ID)
 		})
 
 	case "act-prune-net":
-		return m, runDockerAction(m.ctx, id, func(ctx context.Context) (string, error) {
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			return "Pruned unused networks", act.PruneNetworks(ctx)
 		})
 
@@ -239,8 +355,23 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		v := m.volumes[m.cursor]
-		return m, runDockerAction(m.ctx, id, func(ctx context.Context) (string, error) {
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			return "Removed " + v.Name, act.RemoveVolume(ctx, v.Name)
+		})
+
+	case "act-prune-vol":
+		ext, ok := m.api.(ExtraActionAPI)
+		if !ok {
+			return m, func() tea.Msg {
+				return dockerActionMsg{btnID: id, err: fmt.Errorf("volume prune unavailable")}
+			}
+		}
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
+			reclaimed, err := ext.PruneVolumes(ctx)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Pruned volumes (%s)", humanBytes(reclaimed)), nil
 		})
 
 	case "act-pull-img":
@@ -254,7 +385,8 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 				return dockerActionMsg{btnID: id, err: fmt.Errorf("untagged image")}
 			}
 		}
-		return m, runDockerAction(m.ctx, id, func(ctx context.Context) (string, error) {
+		m.status = "pulling " + ref + "…"
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			return "Pulled " + ref, act.PullImage(ctx, ref)
 		})
 
@@ -263,19 +395,37 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		img := m.images[m.cursor]
-		return m, runDockerAction(m.ctx, id, func(ctx context.Context) (string, error) {
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			return "Removed " + img.DisplayName(), act.RemoveImage(ctx, img.ID)
+		})
+
+	case "act-prune-img":
+		ext, ok := m.api.(ExtraActionAPI)
+		if !ok {
+			return m, func() tea.Msg {
+				return dockerActionMsg{btnID: id, err: fmt.Errorf("image prune unavailable")}
+			}
+		}
+		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
+			reclaimed, err := ext.PruneImages(ctx)
+			if err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("Pruned images (%s)", humanBytes(reclaimed)), nil
 		})
 	}
 	return m, nil
 }
 
-func runDockerAction(parent context.Context, btnID string, fn func(context.Context) (string, error)) tea.Cmd {
+func runDockerAction(parent context.Context, btnID string, timeout time.Duration, fn func(context.Context) (string, error)) tea.Cmd {
 	if parent == nil {
 		parent = context.Background()
 	}
+	if timeout <= 0 {
+		timeout = defaultActionTimeout
+	}
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(parent, actionTimeout)
+		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		label, err := fn(ctx)
 		return dockerActionMsg{label: label, btnID: btnID, err: err}

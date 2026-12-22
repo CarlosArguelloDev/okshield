@@ -7,6 +7,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	zone "github.com/lrstanley/bubblezone"
+
+	"github.com/CarlosArguelloDev/okshield/internal/summarizer"
 )
 
 // Update handles messages. It never blocks: any I/O is delegated to tea.Cmd.
@@ -37,9 +39,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case metricsTickMsg:
 		if m.metricsInFlight {
-			return m, scheduleMetrics()
+			return m, scheduleMetrics(m.metricsInterval)
 		}
-		return m, tea.Batch(scheduleMetrics(), m.metricsCmd())
+		return m, tea.Batch(scheduleMetrics(m.metricsInterval), m.metricsCmd())
 
 	case metricsSampleMsg:
 		if msg.seq == m.metricsSeq || m.metricsSeq == 0 {
@@ -93,6 +95,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.focus == FocusCommand {
 			return m.updateCommandBar(msg)
 		}
+		if m.pendingConfirm != "" {
+			return m.updateConfirmKey(msg)
+		}
 		return m.updateNavigation(msg)
 
 	case tea.MouseMsg:
@@ -143,6 +148,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) updateConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y", "Y", "enter":
+		actID := m.pendingConfirm
+		m.pendingConfirm = ""
+		m.pendingLabel = ""
+		return m.triggerAction(actID)
+	case "n", "N", "esc":
+		m.pendingConfirm = ""
+		m.pendingLabel = ""
+		m.status = "action cancelled"
+		return m, nil
+	case "left", "h":
+		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks && m.cursor >= 0 && m.cursor < len(m.networks) {
+			attached := m.networkContainers(m.networks[m.cursor])
+			if len(attached) > 1 {
+				m.disconnectIdx = (m.disconnectIdx + len(attached) - 1) % len(attached)
+			}
+		}
+	case "right", "l":
+		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks && m.cursor >= 0 && m.cursor < len(m.networks) {
+			attached := m.networkContainers(m.networks[m.cursor])
+			if len(attached) > 1 {
+				m.disconnectIdx = (m.disconnectIdx + 1) % len(attached)
+			}
+		}
+	}
+	return m, nil
+}
+
 func (m Model) updateCommandBar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
@@ -185,6 +220,46 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.metricKind = (m.metricKind + 1) % metricKindCount
 			return m, nil
 		}
+	case "y":
+		return m.copyCurrentShortcut()
+	case "r":
+		if c, ok := m.selectedContainer(); ok && c.State == "running" {
+			return m.triggerAction("act-restart")
+		}
+	case "s":
+		if c, ok := m.selectedContainer(); ok {
+			if c.State == "running" || c.State == "paused" {
+				return m.triggerAction("act-stop")
+			}
+			return m.triggerAction("act-start")
+		}
+	case "p":
+		if c, ok := m.selectedContainer(); ok {
+			if c.State == "running" {
+				return m.triggerAction("act-pause")
+			}
+			if c.State == "paused" {
+				return m.triggerAction("act-unpause")
+			}
+		}
+	case "x":
+		if c, ok := m.selectedContainer(); ok && c.State == "running" {
+			return m.triggerAction("act-shell")
+		}
+	case "d":
+		if m.readOnly {
+			return m.triggerAction("act-rm")
+		}
+		if c, ok := m.selectedContainer(); ok {
+			lbl := "Rm " + c.Name
+			if c.State == "running" || c.State == "paused" {
+				lbl = "Force Rm running " + c.Name
+			}
+			m.pendingConfirm = "act-rm"
+			m.pendingLabel = lbl
+			m.focus = FocusMetadata
+			return m, nil
+		}
 	case "1":
 		return m.dispatch(Command{Kind: CmdContainers})
 	case "2":
@@ -198,12 +273,39 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "shift+tab":
 		m.focus = Focus((int(m.focus) + focusPaneCount - 1) % focusPaneCount)
 	case "left", "h":
+		if m.focus == FocusMetadata {
+			_, specs := m.contextActions()
+			if len(specs) > 0 {
+				m.actionCursor = (m.actionCursor + len(specs) - 1) % len(specs)
+			}
+			return m, nil
+		}
 		m.tab = (m.tab + tabCount - 1) % tabCount
 		m.mainScroll = 0
 	case "right", "l":
+		if m.focus == FocusMetadata {
+			_, specs := m.contextActions()
+			if len(specs) > 0 {
+				m.actionCursor = (m.actionCursor + 1) % len(specs)
+			}
+			return m, nil
+		}
 		m.tab = (m.tab + 1) % tabCount
 		m.mainScroll = 0
 	case "enter":
+		if m.focus == FocusMetadata {
+			_, specs := m.contextActions()
+			if len(specs) > 0 {
+				sp := specs[clampInt(m.actionCursor, 0, len(specs)-1)]
+				if sp.destructive {
+					m.pendingConfirm = sp.id
+					m.pendingLabel = sp.confirmLabel
+					return m, nil
+				}
+				return m.triggerAction(sp.id)
+			}
+			return m, nil
+		}
 		m.focus = FocusMain
 	case "up", "k":
 		switch m.focus {
@@ -255,14 +357,43 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) copyCurrentShortcut() (tea.Model, tea.Cmd) {
+	if m.tab == TabLogs && len(m.clusters) > 0 {
+		var b strings.Builder
+		for i, cl := range m.clusters {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(&b, "[%s] x%d: %s", cl.Severity, cl.Count, cl.Template)
+		}
+		return m, copyToClipboard(b.String(), fmt.Sprintf("%d patterns", len(m.clusters)), "copy-logs-dedup")
+	}
+	targets := m.metaCopyTargets()
+	if len(targets) == 0 {
+		return m, nil
+	}
+	t := targets[0]
+	return m, copyToClipboard(t.value, t.label, "copy-meta-"+t.key)
+}
+
 func (m *Model) resetSelectionState() {
 	m.mainScroll = 0
 	m.metaScroll = 0
+	m.actionCursor = 0
+	m.disconnectIdx = 0
 	m.pendingConfirm = ""
 	m.pendingLabel = ""
 	m.detailErr = nil
 	m.logs = nil
 	m.clusters = nil
+}
+
+func (m Model) analyzeOpts() summarizer.AnalyzeOptions {
+	return summarizer.AnalyzeOptions{
+		MaxClusters:  5,
+		CPUThreshold: m.cpuThreshold,
+		MemThreshold: m.memThreshold,
+	}
 }
 
 // applyResources stores a fresh snapshot without starting extra refresh loops.
@@ -289,7 +420,7 @@ func (m Model) applyResources(msg resourcesMsg) (tea.Model, tea.Cmd) {
 
 	if first {
 		m.status = fmt.Sprintf("docker connected · %d containers", len(m.containers))
-		return m, tea.Batch(m.detailCmd(), m.metricsCmd(), runPulse(m.ctx, m.api, m.containers, defaultPulseTimeout))
+		return m, tea.Batch(m.detailCmd(), m.metricsCmd(), runPulseWithOptions(m.ctx, m.api, m.containers, m.pulseTimeout, m.analyzeOpts()))
 	}
 	return m, nil
 }
@@ -300,10 +431,11 @@ func (m Model) dispatch(c Command) (tea.Model, tea.Cmd) {
 	case CmdWhatsup:
 		m.tab = TabSummary
 		m.status = "running deterministic summary (/whatsup)…"
-		return m, runPulse(m.ctx, m.api, m.containers, defaultPulseTimeout)
+		return m, runPulseWithOptions(m.ctx, m.api, m.containers, m.pulseTimeout, m.analyzeOpts())
 	case CmdContainers, CmdNetworks, CmdVolumes, CmdImages:
 		m.view = View(c.Kind - CmdContainers)
 		m.cursor = 0
+		m.focus = FocusSidebar
 		m.resetSelectionState()
 		m.status = "view: " + m.view.String()
 		return m, m.detailCmd()

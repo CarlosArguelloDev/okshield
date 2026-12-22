@@ -44,6 +44,13 @@ type ActionAPI interface {
 	RemoveImage(ctx context.Context, id string) error
 }
 
+// ExtraActionAPI optionally exposes Kill and Prune operations.
+type ExtraActionAPI interface {
+	KillContainer(ctx context.Context, id string) error
+	PruneImages(ctx context.Context) (uint64, error)
+	PruneVolumes(ctx context.Context) (uint64, error)
+}
+
 type dockerActionMsg struct {
 	label string
 	btnID string
@@ -172,9 +179,17 @@ func fetchDetail(parent context.Context, api DockerAPI, id string, seq int) tea.
 }
 
 // runPulse executes the deterministic /whatsup engine across all containers
-// using a bounded worker pool, running Inspect, Stats, and Logs concurrently
-// per container.
+// using default thresholds.
 func runPulse(parent context.Context, api DockerAPI, containers []docker.Container, timeout time.Duration) tea.Cmd {
+	return runPulseWithOptions(parent, api, containers, timeout, summarizer.AnalyzeOptions{
+		MaxClusters:  5,
+		CPUThreshold: summarizer.HighCPUThreshold,
+		MemThreshold: summarizer.HighMemThreshold,
+	})
+}
+
+// runPulseWithOptions executes /whatsup with a bounded worker pool and custom thresholds.
+func runPulseWithOptions(parent context.Context, api DockerAPI, containers []docker.Container, timeout time.Duration, opts summarizer.AnalyzeOptions) tea.Cmd {
 	if api == nil {
 		return nil
 	}
@@ -256,7 +271,7 @@ func runPulse(parent context.Context, api DockerAPI, containers []docker.Contain
 		}
 		wg.Wait()
 		return pulseMsg{
-			report:        summarizer.Analyze(inputs, 5),
+			report:        summarizer.AnalyzeWithOptions(inputs, opts),
 			partialErrors: int(partialErrors.Load()),
 		}
 	}
@@ -266,8 +281,11 @@ func scheduleRefresh() tea.Cmd {
 	return tea.Tick(refreshInterval, func(time.Time) tea.Msg { return refreshTickMsg{} })
 }
 
-func scheduleMetrics() tea.Cmd {
-	return tea.Tick(metricsInterval, func(time.Time) tea.Msg { return metricsTickMsg{} })
+func scheduleMetrics(interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		interval = metricsInterval
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg { return metricsTickMsg{} })
 }
 
 // fetchMetrics collects a non-blocking live stats sample for a container.

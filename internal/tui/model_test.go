@@ -207,6 +207,18 @@ func (f fakeDocker) RemoveImage(_ context.Context, id string) error {
 	f.record("rm-img:" + id)
 	return nil
 }
+func (f fakeDocker) KillContainer(_ context.Context, id string) error {
+	f.record("kill:" + id)
+	return nil
+}
+func (f fakeDocker) PruneImages(context.Context) (uint64, error) {
+	f.record("prune-img")
+	return 1024, nil
+}
+func (f fakeDocker) PruneVolumes(context.Context) (uint64, error) {
+	f.record("prune-vol")
+	return 2048, nil
+}
 
 func TestResourcesAndDetailsRender(t *testing.T) {
 	fd := fakeDocker{
@@ -520,7 +532,7 @@ func TestCopyToClipboardZones(t *testing.T) {
 	if cmd := clickZone("act-rm"); cmd != nil {
 		t.Fatalf("clicking destructive act-rm should wait for confirmation, got cmd")
 	}
-	if model.pendingConfirm != "act-rm" || !strings.Contains(model.View(), "Confirm Rm api?") {
+	if model.pendingConfirm != "act-rm" || !strings.Contains(model.View(), "Force Rm running api?") {
 		t.Fatalf("expected confirmation prompt, got pendingConfirm=%q", model.pendingConfirm)
 	}
 	_ = clickZone("act-cancel")
@@ -704,5 +716,114 @@ func TestStatusBarAndNarrowLayoutAndFixes(t *testing.T) {
 		if w := lipgloss.Width(line); w > 60 {
 			t.Errorf("narrow help line %d width %d > 60: %q", i, w, line)
 		}
+	}
+}
+
+func TestKeyboardActionsReadOnlyAndDisconnectPicker(t *testing.T) {
+	var ops []string
+	fd := fakeDocker{
+		actions: &ops,
+		containers: []docker.Container{
+			{ID: "c1", Name: "api", State: "running", Networks: []docker.NetAttachment{{Network: "appnet", IP: "172.20.0.2"}}},
+			{ID: "c2", Name: "db", State: "running", Networks: []docker.NetAttachment{{Network: "appnet", IP: "172.20.0.3"}}},
+		},
+		networks: []docker.Network{{ID: "n1", Name: "appnet", Driver: "bridge"}},
+	}
+
+	// 1. FocusMetadata navigation + enter triggers destructive confirm -> y confirms.
+	m, _ := New(Options{Docker: fd}).Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	model := m.(Model)
+	out, _ := model.Update(resourcesMsg{containers: fd.containers, networks: fd.networks})
+	model = out.(Model)
+	model = key(model, "j") // select api
+	model = key(model, "tab")
+	model = key(model, "tab")
+	model = key(model, "tab") // FocusMetadata
+	if model.focus != FocusMetadata {
+		t.Fatalf("focus = %v, want FocusMetadata", model.focus)
+	}
+	model = key(model, "right") // Stop
+	model = key(model, "right") // Pause
+	model = key(model, "right") // Kill (destructive)
+	model = key(model, "enter")
+	if model.pendingConfirm != "act-kill" {
+		t.Fatalf("expected pendingConfirm=act-kill, got %q", model.pendingConfirm)
+	}
+	model = key(model, "n")
+	if model.pendingConfirm != "" {
+		t.Fatalf("expected n to cancel confirm")
+	}
+	// Re-open with direct shortcut 'd', confirm with 'y'.
+	model = key(model, "d")
+	if model.pendingConfirm != "act-rm" {
+		t.Fatalf("expected d shortcut to prompt act-rm, got %q", model.pendingConfirm)
+	}
+	out, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	model = out.(Model)
+	if cmd == nil {
+		t.Fatal("expected cmd after y confirm")
+	}
+	_ = cmd()
+	// Direct shortcuts r and s.
+	_, rCmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if rCmd != nil {
+		_ = rCmd()
+	}
+	_, sCmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	if sCmd != nil {
+		_ = sCmd()
+	}
+	if len(ops) != 3 || ops[0] != "rm:c1" || ops[1] != "restart:c1" || ops[2] != "stop:c1" {
+		t.Errorf("unexpected ops: %v", ops)
+	}
+
+	// 2. Multi-container DisconnectNetwork picker cycles target with left/right before confirming.
+	ops = ops[:0]
+	model = key(model, "2") // ViewNetworks
+	model = key(model, "tab")
+	model = key(model, "tab")
+	model = key(model, "tab")   // FocusMetadata
+	model = key(model, "right") // act-disconnect
+	model = key(model, "enter")
+	if model.pendingConfirm != "act-disconnect" || !strings.Contains(model.View(), "Disconnect api from appnet?") {
+		t.Fatalf("expected disconnect prompt for api, got %q", model.pendingConfirm)
+	}
+	model = key(model, "right") // switch to db
+	if !strings.Contains(model.View(), "Disconnect db from appnet?") {
+		t.Fatalf("expected disconnect prompt switched to db")
+	}
+	out, dCmd := model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = out.(Model)
+	if dCmd == nil {
+		t.Fatal("expected cmd for confirmed disconnect")
+	}
+	_ = dCmd()
+	if len(ops) != 1 || ops[0] != "disconnect:n1:c2" {
+		t.Errorf("expected disconnect db (c2), got %v", ops)
+	}
+
+	// 3. Read-only mode hides mutating actions, shows [RO], and blocks shortcuts.
+	ops = ops[:0]
+	rm, _ := New(Options{Docker: fd, ReadOnly: true}).Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	rmodel := rm.(Model)
+	out, _ = rmodel.Update(resourcesMsg{containers: fd.containers, networks: fd.networks})
+	rmodel = out.(Model)
+	rmodel = key(rmodel, "j")
+	if !strings.Contains(rmodel.View(), " RO ") {
+		t.Errorf("expected RO badge in status bar")
+	}
+	_, specs := rmodel.contextActions()
+	if len(specs) != 0 {
+		t.Errorf("expected no mutating actions for container in read-only mode, got %+v", specs)
+	}
+	_, roCmd := rmodel.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	if roCmd != nil {
+		msg := roCmd()
+		if am, ok := msg.(dockerActionMsg); !ok || am.err == nil {
+			t.Errorf("expected read-only error from shortcut r, got %#v", msg)
+		}
+	}
+	if len(ops) != 0 {
+		t.Errorf("expected zero mutations in read-only mode, got %v", ops)
 	}
 }

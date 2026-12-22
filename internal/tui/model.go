@@ -89,6 +89,17 @@ type Options struct {
 	Ctx context.Context
 	// Docker is the Engine API client (nil disables Docker features).
 	Docker DockerAPI
+	// ReadOnly disables all mutating Docker actions.
+	ReadOnly bool
+	// DockerHost is passed to `docker -H` when opening an interactive shell.
+	DockerHost string
+	// MetricsInterval controls the live stats polling cadence (default 1s).
+	MetricsInterval time.Duration
+	// CPUThreshold and MemThreshold configure /whatsup anomaly detection (default 85%).
+	CPUThreshold float64
+	MemThreshold float64
+	// PulseTimeout bounds each /whatsup scan (default 20s).
+	PulseTimeout time.Duration
 }
 
 // Model is the root Bubble Tea model of OkShield.
@@ -97,21 +108,29 @@ type Model struct {
 	width  int
 	height int
 
-	ctx context.Context
-	api DockerAPI
+	ctx             context.Context
+	api             DockerAPI
+	readOnly        bool
+	dockerHost      string
+	metricsInterval time.Duration
+	cpuThreshold    float64
+	memThreshold    float64
+	pulseTimeout    time.Duration
 
 	hostname string
 	memAlloc uint64
 	docker   ConnState
 
-	view       View
-	tab        Tab
-	focus      Focus
-	cursor     int
-	metricKind MetricKind
-	mainScroll int
-	procScroll int
-	metaScroll int
+	view          View
+	tab           Tab
+	focus         Focus
+	cursor        int
+	actionCursor  int
+	disconnectIdx int
+	metricKind    MetricKind
+	mainScroll    int
+	procScroll    int
+	metaScroll    int
 
 	containers []docker.Container
 	networks   []docker.Network
@@ -152,6 +171,18 @@ func New(opts Options) Model {
 	if opts.Ctx == nil {
 		opts.Ctx = context.Background()
 	}
+	if opts.MetricsInterval <= 0 {
+		opts.MetricsInterval = metricsInterval
+	}
+	if opts.CPUThreshold <= 0 {
+		opts.CPUThreshold = summarizer.HighCPUThreshold
+	}
+	if opts.MemThreshold <= 0 {
+		opts.MemThreshold = summarizer.HighMemThreshold
+	}
+	if opts.PulseTimeout <= 0 {
+		opts.PulseTimeout = defaultPulseTimeout
+	}
 	ti := textinput.New()
 	ti.Prompt = "> "
 	ti.Placeholder = "type /help to see commands"
@@ -181,6 +212,12 @@ func New(opts Options) Model {
 		styles:            s,
 		ctx:               opts.Ctx,
 		api:               opts.Docker,
+		readOnly:          opts.ReadOnly,
+		dockerHost:        opts.DockerHost,
+		metricsInterval:   opts.MetricsInterval,
+		cpuThreshold:      opts.CPUThreshold,
+		memThreshold:      opts.MemThreshold,
+		pulseTimeout:      opts.PulseTimeout,
 		hostname:          host,
 		history:           make(map[string]*MetricSeries),
 		cpuBar:            cpuBar,
@@ -193,7 +230,7 @@ func New(opts Options) Model {
 
 // Init starts background ticks and the first infrastructure snapshot.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(sampleMem(), scheduleRefresh(), scheduleMetrics(), textinput.Blink, fetchResources(m.ctx, m.api))
+	return tea.Batch(sampleMem(), scheduleRefresh(), scheduleMetrics(m.metricsInterval), textinput.Blink, fetchResources(m.ctx, m.api))
 }
 
 // sampleMem schedules the next self-memory sample. runtime.ReadMemStats is

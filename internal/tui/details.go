@@ -160,7 +160,7 @@ func (m Model) renderMetrics(bodyRows int) string {
 	}
 	xAxis := strings.Repeat(" ", 10) + "└" + strings.Repeat("─", chartW)
 	b.WriteString(s.Muted.Render(xAxis) + "\n")
-	spanSec := max(1, int(time.Duration(chartW)*metricsInterval/time.Second))
+	spanSec := max(1, int(time.Duration(chartW)*m.metricsInterval/time.Second))
 	spanLabel := fmt.Sprintf("-%ds", spanSec)
 	timeSpan := max(2, chartW-len(spanLabel)-len(tr.MetricsNow))
 	b.WriteString(s.Muted.Render(strings.Repeat(" ", 10)+spanLabel+strings.Repeat(" ", timeSpan)+tr.MetricsNow) + "\n\n")

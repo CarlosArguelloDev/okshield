@@ -62,21 +62,26 @@ func (m Model) renderStatusBar(w int) string {
 		stStyle = s.OK
 	}
 
+	prefix := ""
+	if m.readOnly {
+		prefix = s.StatusBadge(HealthDegraded, " RO ") + " "
+	}
+	prefixW := lipgloss.Width(prefix)
 	hint := ""
 	if w >= 64 {
 		hint = "? pulse · / cmd · q quit"
 	}
 	hintW := lipgloss.Width(hint)
-	availLeft := max(4, w-2)
+	availLeft := max(4, w-prefixW-2)
 	if hintW > 0 {
-		availLeft = max(4, w-hintW-4)
+		availLeft = max(4, w-prefixW-hintW-4)
 	}
 	leftPlain := truncate(st, availLeft)
-	left := stStyle.Render(leftPlain)
+	left := prefix + stStyle.Render(leftPlain)
 	if hint == "" {
 		return " " + left
 	}
-	gap := max(1, w-lipgloss.Width(leftPlain)-hintW-2)
+	gap := max(1, w-prefixW-lipgloss.Width(leftPlain)-hintW-2)
 	return " " + left + strings.Repeat(" ", gap) + s.Muted.Render(hint) + " "
 }
 
