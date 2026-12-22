@@ -7,21 +7,28 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+$GitCmd = Get-Command git -ErrorAction SilentlyContinue
+
 if (-not $Version) {
-    try {
-        $gitVer = (& "C:\Program Files\Git\cmd\git.exe" describe --tags --always --dirty 2>$null)
-        if ($gitVer) { $Version = $gitVer.Trim() }
-    } catch {
-        $Version = "v0.1.0-dev"
+    if ($GitCmd) {
+        try {
+            $gitVer = (& $GitCmd.Source describe --tags --always --dirty 2>$null)
+            if ($gitVer) { $Version = $gitVer.Trim() }
+        } catch {
+            $Version = "v0.1.0-dev"
+        }
     }
 }
 if (-not $Version) { $Version = "v0.1.0-dev" }
 
-try {
-    $gitCommit = (& "C:\Program Files\Git\cmd\git.exe" rev-parse --short HEAD 2>$null)
-    if ($gitCommit) { $Commit = $gitCommit.Trim() } else { $Commit = "none" }
-} catch {
-    $Commit = "none"
+$Commit = "none"
+if ($GitCmd) {
+    try {
+        $gitCommit = (& $GitCmd.Source rev-parse --short HEAD 2>$null)
+        if ($gitCommit) { $Commit = $gitCommit.Trim() }
+    } catch {
+        $Commit = "none"
+    }
 }
 
 $Date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")

@@ -27,13 +27,6 @@ go.work
 go.work.sum
 /vendor/
 
-# --- Telemetry data (DuckDB local stores) ---
-*.duckdb
-*.duckdb.wal
-*.db
-*.db-wal
-/data/
-
 # --- Logs & temp ---
 *.log
 /tmp/

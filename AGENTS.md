@@ -1,105 +1,118 @@
-# AGENTS.md — Guía Operativa y de Arquitectura para OkShield
+# AGENTS.md — Operational & Architecture Guide for OkShield
 
-Este documento define las reglas obligatorias para cualquier agente de IA o desarrollador que trabaje en **OkShield**. Léelo completo antes de escribir código o ejecutar comandos.
-
----
-
-## 1. Visión General de OkShield
-**OkShield** es una TUI (Terminal User Interface) de alto rendimiento y bajo consumo escrita en Go puro para inspección de infraestructura Docker (contenedores, redes, volúmenes), métricas en tiempo real y síntesis determinista de logs (*Drain-like clustering* con detección de anomalías vía `/whatsup`). Funciona 100% en memoria, con cero escrituras a disco, protegiendo medios flash (como tarjetas MicroSD en Raspberry Pi) y consumiendo menos de 20MB de RAM.
+This document defines mandatory rules for any AI agent or developer working on **OkShield**. Read it completely before writing code or running commands.
 
 ---
 
-## 2. Regla #1: Flujo de Trabajo Micro-Iterativo y Commits Atómicos
-- **PROHIBIDO hacer commits gigantes.** Una funcionalidad solicitada por el usuario DEBE dividirse en múltiples commits pequeños y incrementales.
-- **Secuencia obligatoria para cada tarea:**
-  1. Implementar un sub-componente mínimo (ej. definir structs, crear interfaz, agregar estilo, crear query).
-  2. Verificar que compila (`go build ./...`) y pasa tests (`go test ./...`).
-  3. Hacer commit inmediato usando **Conventional Commits**:
-     - `feat(tui): add rounded border layout inspired by antigravity`
-     - `feat(docker): implement container network and volume inspector`
-     - `feat(summarizer): add deterministic log fingerprinting without AI`
-  4. Continuar con el siguiente sub-paso de la misma solicitud.
+## 1. Overview
+**OkShield** is a fast, low-latency, low-footprint pure-Go TUI (Terminal User Interface) for production Docker infrastructure inspection (containers, networks, volumes, images), real-time metrics, and deterministic log synthesis (*Drain-style clustering* and anomaly correlation via `/whatsup` and `-pulse`). It operates 100% in memory with zero mandatory disk writes, fast startup, responsive concurrency, and a small static binary (`CGO_ENABLED=0`).
 
 ---
 
-## 3. Arquitectura del Sistema
+## 2. Rule #1: Micro-Iterative Workflow & Atomic Commits
+- **NEVER make giant commits.** Every feature or fix MUST be split into small, incremental, single-purpose commits.
+- **Mandatory sequence for each change:**
+  1. Implement a minimal sub-component (struct, interface, style, endpoint, or fix).
+  2. Run the quality gates and confirm everything passes:
+     - `gofmt -l .` (empty output)
+     - `go vet ./...`
+     - `go build ./...`
+     - `go test -race ./...`
+  3. Commit immediately using **Conventional Commits**:
+     - `feat(tui): add keyboard-first action execution and readonly mode`
+     - `fix(docker): parse PullImage NDJSON errors and enrich inspect metadata`
+     - `fix(summarizer): eliminate severity false positives and add Drain clustering`
+  4. Proceed to the next atomic step.
+
+---
+
+## 3. System Architecture
 ```text
 +-----------------------------------------------------------------------+
 |                       OkShield TUI (Bubble Tea)                       |
-|  [Header: Host/RAM] [Sidebar: Containers/Net/Vol] [Main: Resumen/Logs]|
-|  [Command Bar: /whatsup | /containers | /networks | /volumes | /lang]  |
+|  [Sidebar: Views/Host/Mem] [Browser: Filterable] [Tabs: Summary|      |
+|   Metrics|Details|Logs] [Processes/Anomalies] [Actions] [Status Bar]  |
 +-----------------------------------+-----------------------------------+
                                     |
-                                    | tea.Msg / tea.Cmd (Async)
+                                    | tea.Msg / tea.Cmd (Async, cancellable)
                                     v
 +-----------------------------------------------------------------------+
 |                     Core Processing Layer (Go)                        |
-|  Deterministic Summarizer (Sin IA / 100% Go):                         |
-|  - Drain-like Log Clustering (extrae plantillas de miles de logs)     |
-|  - Correlador de estados (ExitCodes, OOM, Restart Counts, Spikes)     |
-|  - Reporte compacto de salud y anomalías por contenedor               |
+|  Deterministic Summarizer (Zero-AI / Pure Go):                        |
+|  - Structured JSON & plain-text normalization                         |
+|  - Drain-style template clustering with wildcard merging              |
+|  - State/resource anomaly correlator (ExitCodes, OOM, CPU/RAM/Throt)  |
 +-----------------------------------+-----------------------------------+
                                     |
                                     v
 +-----------------------------------------------------------------------+
-|                     Docker Engine API (/var/run)                      |
-|  - Contenedores, Redes, Volúmenes                                     |
-|  - Stats Stream (CPU/RAM/Net/Disk IO) & Tail Log Stream               |
-|  - 100% en memoria: cero dependencias CGO, cero escrituras a disco   |
+|                     Docker Engine API Client (Go)                     |
+|  - Transports: unix://, npipe://, tcp:// (+mTLS), ssh://, contexts    |
+|  - Bounded concurrent worker pools for /whatsup & resource snapshots  |
+|  - Real-time /events stream, live stats stream, follow log stream     |
+|  - Pure Go, zero CGO, zero mandatory disk writes                      |
 +-----------------------------------------------------------------------+
 ```
 
-## 4. Motores de Análisis: Resumen Determinista (`/whatsup`)
-OkShield sintetiza lo que ocurre con algoritmos deterministas en Go puro:
-1. **Normalización y Clustering de Logs:** Reemplazar UUIDs, IPs, timestamps, rutas y números por comodines (`<IP>`, `<NUM>`, `<HEX>`) para agrupar 10,000 líneas repetitivas en patrones únicos con su contador de frecuencia y severidad (`[ERROR] x432: Connection refused to <IP>:<PORT>`).
-2. **Detección de Anomalías Estadísticas:** Detectar picos de CPU/RAM y cambios de estado en Docker (`Restarting`, `OOMKilled`, `ExitCode != 0`, CPU throttling).
+---
+
+## 4. Analysis Engine: Deterministic Summary (`/whatsup` / `-pulse`)
+OkShield synthesizes container health using deterministic pure-Go algorithms:
+1. **Log Normalization & Drain-style Clustering:** Supports both structured JSON logs and plain text. Replaces UUIDs, IPs (IPv4/IPv6), URLs, emails, paths, hex literals, and numbers/units with wildcards (`<IP>`, `<PORT>`, `<NUM>`, `<HEX>`, `<UUID>`, `<PATH>`, `<URL>`, `<EMAIL>`). Merges variable tokens in same-length templates into `<*>` with frequency counts and severity (`ERROR`, `WARN`, `INFO`) while avoiding false positives on benign key-value pairs (`errors=0`, `timeout=30s`).
+2. **Anomaly Correlation:** Evaluates `OOMKilled`, non-zero `ExitCode`, `Restarting`, recent/excessive restarts, `unhealthy` healthcheck status, normalized CPU saturation (respecting `NanoCPUs` and `OnlineCPUs`), RAM pressure, and significant CPU throttling ratios. Cleanly exited containers (`ExitCode == 0`) are reported as stopped, not failed.
 
 ---
 
-## 5. Presupuesto Estricto de Memoria (Low Footprint Rules)
-Dado que OkShield corre incluso en SBCs como Raspberry Pi:
-1. **Límite de RAM:** El proceso de Go debe mantenerse por debajo de 20MB en uso normal.
-2. **Ring Buffers y Vistas acotadas:** Nunca usar slices que crezcan indefinidamente (`append` sin límite) para guardar logs en la TUI. Máximo 500 líneas renderizables por contenedor en el `viewport`.
-3. **Cero escrituras a disco:** Operación 100% en memoria para no degradar memorias flash o tarjetas MicroSD.
-4. **Cero fugas de Goroutines:** Todo canal y stream de Docker (`ContainerLogs`, `ContainerStats`) debe cerrarse con `context.WithCancel` al cambiar de vista o salir de la app.
+## 5. Performance & Resource Budget
+OkShield targets **both speed/responsiveness and lightweight efficiency** — never sacrifice UX latency or concurrency for artificial limits:
+1. **Fast & Non-Blocking:** Use concurrent API calls with bounded worker pools, real-time `/events` over blind polling, and decouple fast `Inspect`/`Logs` from slow 1s `Stats` snapshots. Keep hot paths allocation-conscious.
+2. **Lightweight Memory:** Target `<30MB` resident memory in normal production use.
+3. **Bounded Buffers:** Never accumulate unbounded slices. Cap rendered log lines at 500 per container and keep fixed-size ring buffers for metric history.
+4. **Zero Mandatory Disk Writes:** Operate 100% in memory.
+5. **Zero Goroutine Leaks:** Every streaming call (`/events`, `/stats`, `/logs`) and per-selection request must use cancellable `context.Context` and close response bodies promptly on view switch or exit.
 
 ---
 
-## 6. Guía de Estilo Visual (Superfile & Antigravity CLI Inspired)
-- Usar bordes estilizados con títulos y contadores incrustados en los marcos y `lipgloss.RoundedBorder()` para modales superpuestos.
-- **Sistema de Labels / Badges de Estado (tipo píldora):** Reemplazar glifos sueltos por etiquetas rectangulares compactas con fondo de color sólido y texto en negrita de alto contraste:
-  - **` OK ` / ` RUN `**: Fondo verde (`#06D6A0`) con texto oscuro (`#1D2021`) para contenedores activos y sistemas sanos.
-  - **` WARN `**: Fondo ámbar (`#FFD166`) con texto oscuro (`#1D2021`) para advertencias o recursos degradados.
-  - **` ERR ` / ` DOWN `**: Fondo rojo coral (`#EF476F`) con texto blanco (`#FFFFFF`) para errores críticos, caídas o `OOMKilled`.
-  - **` INFO `**: Fondo cian/azul (`#00F5D4`) con texto oscuro (`#1D2021`) para estados informativos.
-- Mostrar siempre el consumo de memoria actual de OkShield (`runtime.MemStats.Alloc`) en la interfaz.
+## 6. Visual Style & UX Guidelines
+- English-only UI.
+- Warm Gruvbox/Superfile-inspired dark palette defined in `internal/tui/theme.go` with embedded top titles and bottom-right badges.
+- Solid pill-style status badges with high contrast:
+  - ` RUN ` / ` OK `: `ColorBadgeOK` (sage green) with dark text.
+  - ` WARN `: `ColorBadgeWarn` (amber) with dark text.
+  - ` ERR ` / ` DOWN `: `ColorBadgeErr` (coral red) with white text.
+  - ` INFO `: `ColorBadgeInfo` (cyan) with dark text.
+- Display OkShield's live heap usage (`runtime.MemStats.Alloc`) in the sidebar and a visible status bar at the bottom for errors, confirmations, and toasts.
+- Keyboard-first operability for every view, filter, action, and confirmation modal; optional mouse support (`--no-mouse`).
 
 ---
 
-## 7. Entorno de Pruebas Remoto (Raspberry Pi)
-- Las pruebas de integración con contenedores reales y medición de consumo de recursos se ejecutan en la Raspberry Pi local (host y usuario definidos en `RPI_HOST` / `RPI_USER`).
-- **Seguridad:** NUNCA escribir contraseñas ni IPs privadas dentro de archivos `.go` o scripts trackeados por Git. Leer siempre desde variables de entorno (`.env` incluido en `.gitignore`): `RPI_HOST`, `RPI_USER`, `RPI_PASS`.
-- Para desplegar y probar en la Raspberry Pi:
-  - Compilar para ARM64 (`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/okshield-linux-arm64 ./cmd/okshield`).
-  - Puedes levantar contenedores ligeros de prueba en la Pi (`alpine`, `nginx`, `redis`) simulando fallos para verificar que `/whatsup` y las métricas responden correctamente.
+## 7. Testing & Verification
+- Every package with logic (`docker`, `summarizer`, `tui`, `version`, `cmd/okshield`) should have table-driven unit tests and pass `go test -race ./...`.
+- Include fuzz tests (`FuzzNormalizeLine`, `FuzzDemuxLines`) for hostile/malformed inputs and benchmarks for hot paths (`BenchmarkNormalizeLine`, `BenchmarkClusterLogs10k`, `BenchmarkDemuxLines`).
+- Verify goroutine cleanup on streaming cancellations.
+- Optional live integration tests run against a local or remote Docker Engine (`DOCKER_HOST` / `DOCKER_CONTEXT`).
+- Verify cross-compilation with `CGO_ENABLED=0` across `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64`.
 
 ---
 
-## 8. Estructura del Repositorio y Convenciones de Código
+## 8. Repository Structure & Code Conventions
 ```text
-cmd/okshield/        -> main (wiring, flags, arranque de la TUI)
-internal/tui/        -> modelos Bubble Tea, estilos lipgloss, overlays, command bar
-internal/docker/     -> cliente Docker SDK (contenedores, redes, volúmenes, stats, logs)
-internal/summarizer/ -> normalización + clustering drain-like + detección de anomalías
-internal/version/    -> metadata de build (inyectada con -ldflags)
+cmd/okshield/        -> main entrypoint (flags, signals, -pulse one-shot, TUI wiring)
+internal/tui/        -> Bubble Tea models, lipgloss styles, overlays, actions, filters
+internal/docker/     -> pure-Go Docker Engine API client (REST, streams, mTLS, SSH, contexts)
+internal/summarizer/ -> normalization, JSON parsing, Drain-style clustering, anomaly correlator
+internal/version/    -> build metadata (injected via -ldflags or runtime buildinfo)
 ```
-- **Todo bajo `internal/`** salvo `cmd/`: no exponemos API pública.
-- **I/O siempre asíncrono:** Docker se ejecuta como `tea.Cmd` o goroutines que emiten `tea.Msg`. `Update()` y `View()` jamás bloquean.
-- **Context first:** toda función que haga I/O recibe `context.Context` como primer parámetro.
-- **Tests:** cada paquete de lógica pura (`summarizer`, `docker`, `tui`) debe tener tests de tabla; incluir benchmarks para el hot path.
-- **Calidad antes de commit:** `gofmt -l .` vacío, `go vet ./...`, `go build ./...` y `go test ./...` en verde.
+- **Everything under `internal/`** except `cmd/`: no public Go API surface.
+- **Async I/O only:** All Docker operations run in `tea.Cmd` or goroutines emitting `tea.Msg`. `Update()` and `View()` never block.
+- **Context first:** Every I/O function takes `context.Context` as its first parameter.
+- **Pre-commit gates:** `gofmt -l .` empty, `go vet ./...`, `go build ./...`, and `go test -race ./...` green.
 
-## 9. Secretos y Entorno Local
-- `.env.example` (trackeado) documenta las variables necesarias sin valores reales.
-- `.env` (ignorado por Git) contiene los valores reales; nunca se commitea, ni se copia a logs, commits, issues o mensajes.
-- Compilación cruzada para la Pi: `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o bin/okshield-linux-arm64 ./cmd/okshield` (100% Go puro, sin dependencias CGO ni toolchain cruzado de C++).
+---
+
+## 9. Environment Variables & Cross-Compilation
+- Never commit secrets, tokens, or private endpoints. `.env.example` (tracked) documents optional standard environment variables only: `DOCKER_HOST`, `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`, `DOCKER_CONTEXT`, `NO_COLOR`.
+- Cross-compile cleanly with `CGO_ENABLED=0` (pure Go, no C toolchain required):
+  - `make build` (current platform)
+  - `make build-arm64` (`linux/arm64`)
+  - `make build-all` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`)

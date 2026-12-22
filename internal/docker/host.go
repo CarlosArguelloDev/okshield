@@ -1,6 +1,6 @@
-// Package docker is a minimal, allocation-conscious client for the Docker
-// Engine API. It deliberately avoids the full moby SDK to keep the binary and
-// resident memory small on SBCs such as the Raspberry Pi.
+// Package docker is a fast, minimal pure-Go client for the Docker Engine API.
+// It deliberately avoids the full moby SDK to keep startup fast, the binary
+// small, and resident memory low.
 package docker
 
 import (
