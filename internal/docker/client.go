@@ -2,32 +2,87 @@ package docker
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 )
 
-// Client talks to the Docker Engine API over unix socket, TCP or named pipe.
-// It is safe for concurrent use.
+// Client talks to the Docker Engine API over unix socket, TCP (optionally mTLS),
+// SSH, or named pipe. It is safe for concurrent use.
 type Client struct {
 	endpoint Endpoint
 	http     *http.Client
 	base     string
 }
 
+// ClientConfig configures how to connect to the Docker Engine API.
+type ClientConfig struct {
+	Host      string
+	Context   string
+	CertPath  string
+	TLSVerify bool
+}
+
 const maxJSONResponseBytes = 16 << 20 // 16 MiB cap against runaway daemon responses
 
-// NewClient builds a client for a DOCKER_HOST-style address ("" = default).
-// No connection is made until the first request.
+// NewClient builds a client for a DOCKER_HOST-style address ("" = default),
+// reading DOCKER_CONTEXT, DOCKER_TLS_VERIFY, and DOCKER_CERT_PATH from the
+// environment. No connection is made until the first request.
 func NewClient(host string) (*Client, error) {
+	tlsVerify := os.Getenv("DOCKER_TLS_VERIFY") != "" && os.Getenv("DOCKER_TLS_VERIFY") != "0"
+	return NewClientWithConfig(ClientConfig{
+		Host:      host,
+		Context:   os.Getenv("DOCKER_CONTEXT"),
+		CertPath:  os.Getenv("DOCKER_CERT_PATH"),
+		TLSVerify: tlsVerify,
+	})
+}
+
+// NewClientWithConfig builds a client using explicit endpoint, context, and mTLS settings.
+func NewClientWithConfig(cfg ClientConfig) (*Client, error) {
+	host := cfg.Host
+	tlsVerify := cfg.TLSVerify
+	certPath := cfg.CertPath
+
+	if host == "" && cfg.Context != "" {
+		ch, cTLS, cCert, err := ResolveContext(defaultDockerConfigDir(), cfg.Context)
+		if err != nil {
+			return nil, err
+		}
+		if ch != "" {
+			host = ch
+			if !tlsVerify {
+				tlsVerify = cTLS
+			}
+			if certPath == "" {
+				certPath = cCert
+			}
+		}
+	} else if host == "" {
+		if ch, cTLS, cCert, err := ResolveContext(defaultDockerConfigDir(), ""); err == nil && ch != "" {
+			host = ch
+			if !tlsVerify {
+				tlsVerify = cTLS
+			}
+			if certPath == "" {
+				certPath = cCert
+			}
+		}
+	}
+
 	ep, err := ParseHost(host)
 	if err != nil {
 		return nil, err
 	}
+
 	d := net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -39,6 +94,8 @@ func NewClient(host string) (*Client, error) {
 				return d.DialContext(ctx, "unix", ep.Addr)
 			case "npipe":
 				return dialPipe(ctx, ep.Addr)
+			case "ssh":
+				return dialSSH(ctx, ep)
 			default:
 				return d.DialContext(ctx, "tcp", ep.Addr)
 			}
@@ -48,13 +105,67 @@ func NewClient(host string) (*Client, error) {
 		IdleConnTimeout:     30 * time.Second,
 		DisableCompression:  true,
 	}
+
+	base := "http://docker"
+	if ep.Scheme == "tcp" && (ep.TLS || tlsVerify) {
+		ep.TLS = true
+		tlsCfg, err := buildTLSConfig(ep.Addr, certPath, tlsVerify)
+		if err != nil {
+			return nil, err
+		}
+		tr.TLSClientConfig = tlsCfg
+		base = "https://docker"
+	}
+
 	return &Client{
 		endpoint: ep,
 		http:     &http.Client{Transport: tr},
-		// Host is ignored for unix/npipe; unversioned paths use the daemon's
+		// Host is ignored for unix/npipe/ssh; unversioned paths use the daemon's
 		// current API version (Docker 29 rejects API < 1.44).
-		base: "http://docker",
+		base: base,
 	}, nil
+}
+
+func buildTLSConfig(addr, certPath string, required bool) (*tls.Config, error) {
+	dir := certPath
+	if dir == "" {
+		dir = defaultDockerConfigDir()
+	}
+	serverName := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		serverName = h
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+	}
+	if dir == "" {
+		return cfg, nil
+	}
+
+	caFile := filepath.Join(dir, "ca.pem")
+	if caData, err := os.ReadFile(caFile); err == nil {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caData) {
+			return nil, fmt.Errorf("docker: invalid CA certificate in %s", caFile)
+		}
+		cfg.RootCAs = pool
+	} else if required && certPath != "" {
+		return nil, fmt.Errorf("docker: read CA certificate %s: %w", caFile, err)
+	}
+
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+	if _, cErr := os.Stat(certFile); cErr == nil {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("docker: load client TLS keypair from %s: %w", dir, err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	} else if required && certPath != "" {
+		return nil, fmt.Errorf("docker: missing client certificate %s: %w", certFile, cErr)
+	}
+	return cfg, nil
 }
 
 // Endpoint returns the resolved daemon endpoint.
