@@ -1,8 +1,10 @@
 package docker
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -81,5 +83,21 @@ func TestResolveContext(t *testing.T) {
 	}
 	if host != "tcp://prod.internal:2376" || !tlsVerify || certPath != tlsDir {
 		t.Errorf("got host=%q tls=%v cert=%q", host, tlsVerify, certPath)
+	}
+}
+
+func TestDialSSHCancelledAndCloseIdempotent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := dialSSH(ctx, Endpoint{Scheme: "ssh", Addr: "example.invalid"}); err != context.Canceled {
+		t.Fatalf("expected context.Canceled before spawning ssh, got %v", err)
+	}
+	pr, pw := io.Pipe()
+	sc := &stdioConn{r: pr, w: pw}
+	if err := sc.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	if err := sc.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
 	}
 }

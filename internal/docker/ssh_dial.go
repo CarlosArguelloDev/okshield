@@ -12,7 +12,12 @@ import (
 )
 
 // dialSSH connects to a remote Docker Engine over ssh:// using `ssh ... docker system dial-stdio`.
+// Process lifetime is owned by the returned net.Conn (not ctx) so http.Transport
+// can safely pool and reuse the connection across requests.
 func dialSSH(ctx context.Context, ep Endpoint) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, err := exec.LookPath("ssh"); err != nil {
 		return nil, fmt.Errorf("docker: ssh client not found in PATH: %w", err)
 	}
@@ -36,7 +41,7 @@ func dialSSH(ctx context.Context, ep Endpoint) (net.Conn, error) {
 	}
 	args = append(args, "--", target, remoteCmd)
 
-	cmd := exec.CommandContext(ctx, "ssh", args...)
+	cmd := exec.Command("ssh", args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("docker: ssh stdin pipe: %w", err)
@@ -50,6 +55,11 @@ func dialSSH(ctx context.Context, ep Endpoint) (net.Conn, error) {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		return nil, fmt.Errorf("docker: start ssh %s: %w", target, err)
+	}
+	if err := ctx.Err(); err != nil {
+		conn := &stdioConn{r: stdout, w: stdin, cmd: cmd}
+		_ = conn.Close()
+		return nil, err
 	}
 	return &stdioConn{
 		r:   stdout,
@@ -75,12 +85,18 @@ func (c *stdioConn) Write(p []byte) (int, error) { return c.w.Write(p) }
 
 func (c *stdioConn) Close() error {
 	c.closeOnce.Do(func() {
-		_ = c.w.Close()
-		_ = c.r.Close()
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
+		if c.w != nil {
+			_ = c.w.Close()
 		}
-		c.closeErr = c.cmd.Wait()
+		if c.r != nil {
+			_ = c.r.Close()
+		}
+		if c.cmd != nil {
+			if c.cmd.Process != nil {
+				_ = c.cmd.Process.Kill()
+			}
+			c.closeErr = c.cmd.Wait()
+		}
 	})
 	return c.closeErr
 }
