@@ -129,3 +129,55 @@ func BenchmarkNormalizeLine(b *testing.B) {
 		_, _ = NormalizeLine(line)
 	}
 }
+
+func BenchmarkNormalizeLineJSON(b *testing.B) {
+	line := `{"ts":"2026-10-22T09:15:02Z","level":"error","msg":"dial failed","host":"10.0.0.5:6379","attempt":3}`
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = NormalizeLine(line)
+	}
+}
+
+func BenchmarkClusterLogs10k(b *testing.B) {
+	lines := make([]string, 10000)
+	for i := range lines {
+		switch i % 4 {
+		case 0:
+			lines[i] = fmt.Sprintf("2026-10-22T09:00:%02dZ [ERROR] Connection refused to 10.0.1.%d:5432", i%60, i%254)
+		case 1:
+			lines[i] = fmt.Sprintf("2026-10-22T09:01:%02dZ [WARN] slow query took %dms", i%60, 100+(i%50))
+		case 2:
+			lines[i] = fmt.Sprintf(`{"ts":"2026-10-22T09:02:%02dZ","level":"info","msg":"http ok","status":200,"ms":%d}`, i%60, i%40)
+		default:
+			lines[i] = fmt.Sprintf("2026-10-22T09:03:%02dZ [WARN] Failed login for user%d", i%60, i%20)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ClusterLogs(lines)
+	}
+}
+
+func FuzzNormalizeLine(f *testing.F) {
+	seeds := []string{
+		"",
+		"2026-10-22T09:15:02Z [ERROR] Connection refused to 10.0.0.15:5432",
+		`{"level":"warn","msg":"slow","ms":123}`,
+		`{"broken":`,
+		"Oct 22 09:15:02 host app: errors=0 timeout=30s",
+		"[22/Oct/2026:09:15:02 +0000] GET /api/errors 200",
+		"1:M 22 Oct 2026 09:15:02.123 * Ready",
+		"\x00\x1b[31mboom\x1b[0m\xff",
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		sev, _ := NormalizeLine(s)
+		if sev != SevError && sev != SevWarn && sev != SevInfo {
+			t.Fatalf("unexpected severity %q for input %q", sev, s)
+		}
+	})
+}

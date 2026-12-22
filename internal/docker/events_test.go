@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -66,4 +68,63 @@ func TestStreamEventsAndCancel(t *testing.T) {
 		t.Fatal("StreamEvents did not unblock promptly after cancel")
 	}
 	_ = pw.Close()
+}
+
+func TestStreamsNoGoroutineLeaks(t *testing.T) {
+	base := runtime.NumGoroutine()
+	c, err := NewClient("tcp://fake:2375")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pipesMu sync.Mutex
+	var pipes []*io.PipeWriter
+	c.http.Transport = streamRoundTripper{func(r *http.Request) (*http.Response, error) {
+		pr, pw := io.Pipe()
+		pipesMu.Lock()
+		pipes = append(pipes, pw)
+		pipesMu.Unlock()
+		ct := "application/json"
+		if r.URL.Path == "/containers/c1/logs" {
+			ct = "application/vnd.docker.multiplexed-stream"
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{ct}},
+			Body:       pr,
+		}, nil
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	evCh := make(chan Event, 1)
+	stCh := make(chan Stats, 1)
+	lgCh := make(chan LogEntry, 1)
+	done := make(chan error, 3)
+
+	go func() { done <- c.StreamEvents(ctx, evCh) }()
+	go func() { done <- c.StreamStats(ctx, "c1", stCh) }()
+	go func() { done <- c.StreamLogs(ctx, "c1", 10, false, lgCh) }()
+
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	for i := 0; i < 3; i++ {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("stream %d did not exit after cancel", i)
+		}
+	}
+	for _, pw := range pipes {
+		_ = pw.Close()
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= base {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := runtime.NumGoroutine(); got > base {
+		t.Errorf("goroutine leak detected: base=%d after=%d", base, got)
+	}
 }

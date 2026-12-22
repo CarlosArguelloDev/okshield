@@ -209,3 +209,35 @@ func TestStreamLogsMuxAndRawCancel(t *testing.T) {
 	}
 	_ = pw2.Close()
 }
+
+func FuzzDemuxLines(f *testing.F) {
+	f.Add(muxFrame(1, "hello\nworld\n"), 10)
+	f.Add([]byte("raw tty\n\x1b[31mred\x1b[0m\n"), 5)
+	f.Add([]byte{1, 0, 0, 0, 0, 0, 0, 2, 'a', '\n'}, 0)
+	f.Add([]byte{2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 'x'}, 20)
+	f.Fuzz(func(t *testing.T, data []byte, maxLines int) {
+		if maxLines > 1000 {
+			maxLines = 1000
+		}
+		lines, err := demuxLines(bytes.NewReader(data), maxLines, muxAuto)
+		if err != nil {
+			return
+		}
+		if maxLines > 0 && len(lines) > maxLines {
+			t.Fatalf("demuxLines returned %d lines > maxLines %d", len(lines), maxLines)
+		}
+	})
+}
+
+func BenchmarkDemuxLines(b *testing.B) {
+	var stream bytes.Buffer
+	for i := 0; i < 200; i++ {
+		stream.Write(muxFrame(1, "2026-10-22T09:15:02Z INFO handling request ok\n"))
+	}
+	data := stream.Bytes()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = demuxLines(bytes.NewReader(data), MaxLogLines, muxYes)
+	}
+}
