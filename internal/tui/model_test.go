@@ -827,3 +827,99 @@ func TestKeyboardActionsReadOnlyAndDisconnectPicker(t *testing.T) {
 		t.Errorf("expected zero mutations in read-only mode, got %v", ops)
 	}
 }
+
+func TestFilterComposeEventsLogsAndRichDetails(t *testing.T) {
+	fd := fakeDocker{
+		containers: []docker.Container{
+			{ID: "c1", Name: "api", Image: "app:1", ComposeProject: "shop", ComposeService: "api", State: "running", Status: "Up 1m"},
+			{ID: "c2", Name: "worker", Image: "wrk:1", State: "running", Status: "Up 1m"},
+		},
+	}
+	m, _ := New(Options{Docker: fd}).Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	model := m.(Model)
+	out, _ := model.Update(resourcesMsg{containers: fd.containers})
+	model = out.(Model)
+
+	// 1. Compose project prefix rendered in Browser.
+	if !strings.Contains(model.View(), "[shop] api") {
+		t.Errorf("expected Compose prefix '[shop] api' in browser list")
+	}
+
+	// 2. Interactive filter via 'f' key.
+	model = key(model, "f")
+	if model.focus != FocusFilter {
+		t.Fatalf("expected FocusFilter after pressing f")
+	}
+	model = key(model, "worker")
+	model = key(model, "enter")
+	if model.filterQuery != "worker" || model.itemCount() != 2 { // General + worker
+		t.Fatalf("filterQuery=%q itemCount=%d, want worker/2", model.filterQuery, model.itemCount())
+	}
+	// Clear via /filter with no args.
+	out, _ = model.dispatch(ParseCommand("/filter"))
+	model = out.(Model)
+	if model.filterQuery != "" || model.itemCount() != 3 {
+		t.Fatalf("expected filter cleared, got query=%q count=%d", model.filterQuery, model.itemCount())
+	}
+
+	// 3. Log severity cycling ('e') and unsupported driver notice.
+	model = key(model, "j") // select api
+	model.tab = TabLogs
+	model.logs = []string{
+		"2026-10-22T09:00:00Z INFO startup ok",
+		"2026-10-22T09:00:01Z ERROR db connection refused",
+	}
+	model.clusters = summarizer.ClusterLogs(model.logs)
+	model = key(model, "e") // ERROR
+	if model.logLevel != summarizer.SevError || len(model.filteredClusters()) != 1 || len(model.filteredLogs()) != 1 {
+		t.Errorf("expected only ERROR logs/clusters after e, got level=%q clusters=%d logs=%d",
+			model.logLevel, len(model.filteredClusters()), len(model.filteredLogs()))
+	}
+	model = key(model, "e") // WARN
+	model = key(model, "e") // INFO
+	model = key(model, "e") // ALL
+	if model.logLevel != "" {
+		t.Errorf("expected logLevel reset to ALL, got %q", model.logLevel)
+	}
+	model.logs = nil
+	model.clusters = nil
+	model.detail = docker.ContainerDetail{Container: docker.Container{ID: "c1", Name: "api"}, LogDriver: "none"}
+	if !strings.Contains(model.renderLogs(20), "does not support reading logs locally") {
+		t.Errorf("expected unsupported log driver explanation")
+	}
+
+	// 4. Real-time /events triggers immediate resources refresh.
+	model.resourcesInFlight = false
+	out, evCmd := model.Update(dockerEventMsg{
+		event: docker.Event{Type: "container", Action: "die", ActorID: "c1"},
+		ok:    true,
+	})
+	model = out.(Model)
+	if !model.resourcesInFlight || evCmd == nil {
+		t.Errorf("expected dockerEventMsg to trigger fetchResources")
+	}
+
+	// 5. Rich containerDetails renders Compose, LogDriver, HealthLog, Top, and redacted Env.
+	model.detail = docker.ContainerDetail{
+		Container:   fd.containers[0],
+		Running:     true,
+		LogDriver:   "json-file",
+		Entrypoint:  []string{"/app"},
+		WorkingDir:  "/srv",
+		User:        "1000",
+		HealthLog:   []docker.HealthCheckEntry{{ExitCode: 1, Output: "conn refused"}},
+		EnvCount:    2,
+		EnvRedacted: []string{"DB_PASS=***", "ENV=prod"},
+		Labels:      map[string]string{"app.tier": "backend"},
+	}
+	model.topTitles = []string{"PID", "CMD"}
+	model.topRows = [][]string{{"1", "/app"}}
+	var b strings.Builder
+	model.containerDetails(kv{b: &b, s: model.styles}, fd.containers[0])
+	det := b.String()
+	for _, want := range []string{"shop / api", "json-file", "/app", "/srv", "conn refused", "DB_PASS=***", "app.tier", "PID"} {
+		if !strings.Contains(det, want) {
+			t.Errorf("containerDetails missing %q:\n%s", want, det)
+		}
+	}
+}

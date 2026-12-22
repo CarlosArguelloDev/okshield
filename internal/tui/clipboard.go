@@ -97,10 +97,11 @@ func (m Model) copyIcon(key string) string {
 func (m Model) metaCopyTargets() []copyTarget {
 	switch m.view {
 	case ViewNetworks:
-		if m.cursor < 0 || m.cursor >= len(m.networks) {
+		nets := m.filteredNetworks()
+		if m.cursor < 0 || m.cursor >= len(nets) {
 			return nil
 		}
-		n := m.networks[m.cursor]
+		n := nets[m.cursor]
 		targets := []copyTarget{
 			{key: "d-net-name", label: n.Name, value: n.Name},
 		}
@@ -114,20 +115,22 @@ func (m Model) metaCopyTargets() []copyTarget {
 		return targets
 
 	case ViewVolumes:
-		if m.cursor < 0 || m.cursor >= len(m.volumes) {
+		vols := m.filteredVolumes()
+		if m.cursor < 0 || m.cursor >= len(vols) {
 			return nil
 		}
-		v := m.volumes[m.cursor]
+		v := vols[m.cursor]
 		return []copyTarget{
 			{key: "d-vol-name", label: v.Name, value: v.Name},
 			{key: "d-vol-mp", label: v.Mountpoint, value: v.Mountpoint},
 		}
 
 	case ViewImages:
-		if m.cursor < 0 || m.cursor >= len(m.images) {
+		imgs := m.filteredImages()
+		if m.cursor < 0 || m.cursor >= len(imgs) {
 			return nil
 		}
-		img := m.images[m.cursor]
+		img := imgs[m.cursor]
 		return []copyTarget{
 			{key: "d-img-tag", label: img.DisplayName(), value: img.DisplayName()},
 			{key: "d-img-id", label: img.ShortID(), value: img.ID},

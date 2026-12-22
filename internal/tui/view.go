@@ -47,6 +47,18 @@ func (m Model) View() string {
 
 func (m Model) renderStatusBar(w int) string {
 	s := m.styles
+	prefix := ""
+	if m.readOnly {
+		prefix = s.StatusBadge(HealthDegraded, " RO ") + " "
+	}
+	if m.focus == FocusFilter {
+		bar := prefix + m.filterInput.View() + "  " + s.Muted.Render("(enter apply · esc clear)")
+		return " " + truncate(bar, max(1, w-2))
+	}
+	if m.filterQuery != "" {
+		prefix += s.StatusBadge(HealthInfo, " filter:"+truncate(m.filterQuery, 16)+" ") + " "
+	}
+
 	st := m.status
 	if st == "" {
 		st = "ready"
@@ -62,13 +74,12 @@ func (m Model) renderStatusBar(w int) string {
 		stStyle = s.OK
 	}
 
-	prefix := ""
-	if m.readOnly {
-		prefix = s.StatusBadge(HealthDegraded, " RO ") + " "
-	}
 	prefixW := lipgloss.Width(prefix)
 	hint := ""
-	if w >= 64 {
+	switch {
+	case w >= 78:
+		hint = "? pulse · / cmd · f filter · q quit"
+	case w >= 64:
 		hint = "? pulse · / cmd · q quit"
 	}
 	hintW := lipgloss.Width(hint)
@@ -198,6 +209,9 @@ func (m Model) renderBrowser(w, h int) string {
 		pathLabel = "/docker/volumes"
 	case ViewImages:
 		pathLabel = "/docker/images"
+	}
+	if m.filterQuery != "" {
+		pathLabel += " [" + truncate(m.filterQuery, 12) + "]"
 	}
 	header := s.Title.Render("🐳 " + pathLabel)
 
@@ -359,6 +373,9 @@ func (m Model) renderList(w, rows int) string {
 		if m.docker == ConnUnknown {
 			return s.StatusGlyph(HealthInfo) + " " + s.Muted.Render(tr.Loading)
 		}
+		if m.filterQuery != "" {
+			return s.Muted.Render("(no matches)")
+		}
 		return s.Muted.Render(tr.Empty)
 	}
 	rows = max(1, rows)
@@ -367,6 +384,7 @@ func (m Model) renderList(w, rows int) string {
 		start = m.cursor - rows + 1
 	}
 	end := min(n, start+rows)
+	fcs := m.filteredContainers()
 
 	var b strings.Builder
 	for i := start; i < end; i++ {
@@ -379,8 +397,8 @@ func (m Model) renderList(w, rows int) string {
 		} else {
 			rowStr = "  " + glyph + " " + s.Text.Render(label)
 		}
-		if m.view == ViewContainers && i > 0 {
-			rowStr = zone.Mark(fmt.Sprintf("container-%s", m.containers[i-1].ID), rowStr)
+		if m.view == ViewContainers && i > 0 && i-1 < len(fcs) {
+			rowStr = zone.Mark(fmt.Sprintf("container-%s", fcs[i-1].ID), rowStr)
 		} else {
 			rowStr = zone.Mark(fmt.Sprintf("row-%d", i), rowStr)
 		}
@@ -398,22 +416,26 @@ func (m Model) listRow(i int) (string, string) {
 	s := m.styles
 	switch m.view {
 	case ViewNetworks:
-		n := m.networks[i]
+		n := m.filteredNetworks()[i]
 		return s.StatusBadge(HealthInfo, " NET "), n.Name + " (" + n.Driver + ")"
 	case ViewVolumes:
-		return s.StatusBadge(HealthInfo, " VOL "), m.volumes[i].Name
+		return s.StatusBadge(HealthInfo, " VOL "), m.filteredVolumes()[i].Name
 	case ViewImages:
-		return s.StatusBadge(HealthInfo, " IMG "), m.images[i].DisplayName()
+		return s.StatusBadge(HealthInfo, " IMG "), m.filteredImages()[i].DisplayName()
 	default:
 		if i == 0 {
 			return s.StatusBadge(HealthInfo, " ALL "), "General"
 		}
-		c := m.containers[i-1]
+		c := m.filteredContainers()[i-1]
+		label := c.Name
+		if c.ComposeProject != "" {
+			label = "[" + c.ComposeProject + "] " + c.Name
+		}
 		h := containerHealth(c)
 		if h == HealthError {
-			return s.StatusBadge(HealthError, GlyphDown), c.Name
+			return s.StatusBadge(HealthError, GlyphDown), label
 		}
-		return s.StatusGlyph(h), c.Name
+		return s.StatusGlyph(h), label
 	}
 }
 

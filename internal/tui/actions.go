@@ -56,8 +56,9 @@ func (m Model) contextActions() (title string, specs []actionSpec) {
 
 	switch m.view {
 	case ViewNetworks:
-		if m.cursor >= 0 && m.cursor < len(m.networks) {
-			n := m.networks[m.cursor]
+		nets := m.filteredNetworks()
+		if m.cursor >= 0 && m.cursor < len(nets) {
+			n := nets[m.cursor]
 			attached := m.networkContainers(n)
 			confirmLbl := "Disconnect from " + n.Name
 			if len(attached) > 0 {
@@ -76,8 +77,9 @@ func (m Model) contextActions() (title string, specs []actionSpec) {
 		return "Actions", nil
 
 	case ViewVolumes:
-		if m.cursor >= 0 && m.cursor < len(m.volumes) {
-			v := m.volumes[m.cursor]
+		vols := m.filteredVolumes()
+		if m.cursor >= 0 && m.cursor < len(vols) {
+			v := vols[m.cursor]
 			return "Actions · " + v.Name, readOnlyOnly([]actionSpec{
 				{id: "act-inspect", label: "[ " + IconInspect + " Inspect ]"},
 				{id: "act-remove-vol", label: "[ " + IconTrash + " Remove ]", confirmLabel: "Remove " + v.Name, destructive: true},
@@ -87,8 +89,9 @@ func (m Model) contextActions() (title string, specs []actionSpec) {
 		return "Actions", nil
 
 	case ViewImages:
-		if m.cursor >= 0 && m.cursor < len(m.images) {
-			img := m.images[m.cursor]
+		imgs := m.filteredImages()
+		if m.cursor >= 0 && m.cursor < len(imgs) {
+			img := imgs[m.cursor]
 			return "Actions · " + img.DisplayName(), readOnlyOnly([]actionSpec{
 				{id: "act-pull-img", label: "[ " + IconDownload + " Pull Latest ]"},
 				{id: "act-inspect", label: "[ " + IconInspect + " Inspect ]"},
@@ -150,17 +153,20 @@ func (m Model) renderActionsBox(w, h int) string {
 	switch {
 	case m.pendingConfirm != "":
 		prompt := "Confirm " + m.pendingLabel + "?"
-		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks && m.cursor >= 0 && m.cursor < len(m.networks) {
-			n := m.networks[m.cursor]
-			attached := m.networkContainers(n)
-			if len(attached) > 0 {
-				idx := m.disconnectIdx % len(attached)
-				if idx < 0 {
-					idx = 0
-				}
-				prompt = fmt.Sprintf("Disconnect %s from %s?", attached[idx].Name, n.Name)
-				if len(attached) > 1 {
-					prompt += fmt.Sprintf(" (%d/%d, ←/→ switch)", idx+1, len(attached))
+		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks {
+			nets := m.filteredNetworks()
+			if m.cursor >= 0 && m.cursor < len(nets) {
+				n := nets[m.cursor]
+				attached := m.networkContainers(n)
+				if len(attached) > 0 {
+					idx := m.disconnectIdx % len(attached)
+					if idx < 0 {
+						idx = 0
+					}
+					prompt = fmt.Sprintf("Disconnect %s from %s?", attached[idx].Name, n.Name)
+					if len(attached) > 1 {
+						prompt += fmt.Sprintf(" (%d/%d, ←/→ switch)", idx+1, len(attached))
+					}
 				}
 			}
 		}
@@ -326,10 +332,11 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 		})
 
 	case "act-disconnect":
-		if m.cursor < 0 || m.cursor >= len(m.networks) {
+		nets := m.filteredNetworks()
+		if m.cursor < 0 || m.cursor >= len(nets) {
 			return m, nil
 		}
-		n := m.networks[m.cursor]
+		n := nets[m.cursor]
 		attached := m.networkContainers(n)
 		if len(attached) == 0 {
 			return m, func() tea.Msg {
@@ -351,10 +358,11 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 		})
 
 	case "act-remove-vol":
-		if m.cursor < 0 || m.cursor >= len(m.volumes) {
+		vols := m.filteredVolumes()
+		if m.cursor < 0 || m.cursor >= len(vols) {
 			return m, nil
 		}
-		v := m.volumes[m.cursor]
+		v := vols[m.cursor]
 		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			return "Removed " + v.Name, act.RemoveVolume(ctx, v.Name)
 		})
@@ -375,10 +383,11 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 		})
 
 	case "act-pull-img":
-		if m.cursor < 0 || m.cursor >= len(m.images) {
+		imgs := m.filteredImages()
+		if m.cursor < 0 || m.cursor >= len(imgs) {
 			return m, nil
 		}
-		img := m.images[m.cursor]
+		img := imgs[m.cursor]
 		ref := img.DisplayName()
 		if ref == img.ShortID() {
 			return m, func() tea.Msg {
@@ -391,10 +400,11 @@ func (m Model) triggerAction(id string) (tea.Model, tea.Cmd) {
 		})
 
 	case "act-remove-img":
-		if m.cursor < 0 || m.cursor >= len(m.images) {
+		imgs := m.filteredImages()
+		if m.cursor < 0 || m.cursor >= len(imgs) {
 			return m, nil
 		}
-		img := m.images[m.cursor]
+		img := imgs[m.cursor]
 		return m, runDockerAction(m.ctx, id, timeout, func(ctx context.Context) (string, error) {
 			return "Removed " + img.DisplayName(), act.RemoveImage(ctx, img.ID)
 		})

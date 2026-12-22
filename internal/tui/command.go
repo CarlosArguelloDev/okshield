@@ -14,6 +14,7 @@ const (
 	CmdImages
 	CmdHelp
 	CmdQuit
+	CmdFilter
 )
 
 // Command is the parsed form of a command bar input.
@@ -40,6 +41,7 @@ var commandTable = []commandSpec{
 	{CmdNetworks, []string{"networks", "n"}, "/networks", "Networks view", "2"},
 	{CmdVolumes, []string{"volumes", "v"}, "/volumes", "Volumes view", "3"},
 	{CmdImages, []string{"images", "img"}, "/images", "Images view", "4"},
+	{CmdFilter, []string{"filter", "find"}, "/filter <text>", "Filter lists and logs", "f"},
 	{CmdHelp, []string{"help", "h"}, "/help", "Show this help overlay", ""},
 	{CmdQuit, []string{"quit", "q", "exit"}, "/quit", "Exit OkShield", "ctrl+c"},
 }

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -228,11 +229,11 @@ func (m Model) renderDetails() string {
 	k := kv{b: &b, s: m.styles}
 	switch m.view {
 	case ViewNetworks:
-		m.networkDetails(k, m.networks[m.cursor])
+		m.networkDetails(k, m.filteredNetworks()[m.cursor])
 	case ViewVolumes:
-		m.volumeDetails(k, m.volumes[m.cursor])
+		m.volumeDetails(k, m.filteredVolumes()[m.cursor])
 	case ViewImages:
-		m.imageDetails(k, m.images[m.cursor])
+		m.imageDetails(k, m.filteredImages()[m.cursor])
 	default:
 		if c, ok := m.selectedContainer(); ok {
 			m.containerDetails(k, c)
@@ -333,6 +334,74 @@ func (m Model) containerDetails(k kv, c docker.Container) {
 				mode = "ro"
 			}
 			k.b.WriteString(fmt.Sprintf("  [%s] %s → %s (%s) %s\n", mt.Type, src, mt.Destination, mode, m.copyIcon(fmt.Sprintf("d-mount-%d", i))))
+		}
+	}
+
+	if c.ComposeProject != "" || c.ComposeService != "" {
+		k.section("Runtime")
+		k.row("compose", strings.Trim(c.ComposeProject+" / "+c.ComposeService, " /"))
+	}
+	if d.ID == c.ID {
+		if d.Entrypoint != nil || d.WorkingDir != "" || d.User != "" || d.LogDriver != "" {
+			if c.ComposeProject == "" && c.ComposeService == "" {
+				k.section("Runtime")
+			}
+			if len(d.Entrypoint) > 0 {
+				k.row("entrypoint", strings.Join(d.Entrypoint, " "))
+			}
+			if d.WorkingDir != "" {
+				k.row("workdir", d.WorkingDir)
+			}
+			if d.User != "" {
+				k.row("user", d.User)
+			}
+			if d.LogDriver != "" {
+				k.row("log driver", d.LogDriver)
+			}
+		}
+		if len(d.HealthLog) > 0 {
+			k.section("Healthcheck Log")
+			for _, entry := range d.HealthLog {
+				badge := s.OK.Render("exit=0")
+				if entry.ExitCode != 0 {
+					badge = s.Err.Render(fmt.Sprintf("exit=%d", entry.ExitCode))
+				}
+				k.b.WriteString(fmt.Sprintf("  [%s] %s\n", badge, s.Text.Render(orDash(entry.Output))))
+			}
+		}
+		if len(m.topRows) > 0 {
+			k.section("Processes")
+			if len(m.topTitles) > 0 {
+				k.b.WriteString("  " + s.Muted.Render(strings.Join(m.topTitles, "  ")) + "\n")
+			}
+			for _, row := range m.topRows {
+				k.b.WriteString("  " + s.Text.Render(strings.Join(row, "  ")) + "\n")
+			}
+		}
+		if len(d.EnvRedacted) > 0 {
+			k.section(fmt.Sprintf("Environment (%d total)", d.EnvCount))
+			limit := min(len(d.EnvRedacted), 16)
+			for _, kvStr := range d.EnvRedacted[:limit] {
+				k.b.WriteString("  " + s.Muted.Render(kvStr) + "\n")
+			}
+			if len(d.EnvRedacted) > limit {
+				k.b.WriteString("  " + s.Muted.Render(fmt.Sprintf("… +%d more", d.EnvCount-limit)) + "\n")
+			}
+		}
+		if len(d.Labels) > 0 {
+			k.section("Labels")
+			keys := make([]string, 0, len(d.Labels))
+			for lk := range d.Labels {
+				keys = append(keys, lk)
+			}
+			sort.Strings(keys)
+			limit := min(len(keys), 8)
+			for _, lk := range keys[:limit] {
+				k.row(lk, d.Labels[lk])
+			}
+			if len(keys) > limit {
+				k.b.WriteString("  " + s.Muted.Render(fmt.Sprintf("… +%d more labels", len(keys)-limit)) + "\n")
+			}
 		}
 	}
 }

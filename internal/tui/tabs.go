@@ -33,7 +33,7 @@ func (m Model) renderPulse(maxLines int) string {
 	if sel, ok := m.selectedContainer(); ok {
 		filtered := make([]summarizer.ContainerPulse, 0, 1)
 		for _, cp := range rep.Containers {
-			if cp.Name == sel.Name {
+			if (cp.ID != "" && cp.ID == sel.ID) || cp.Name == sel.Name {
 				filtered = append(filtered, cp)
 				break
 			}
@@ -77,6 +77,45 @@ func (m Model) renderPulse(maxLines int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+func (m Model) filteredClusters() []summarizer.LogCluster {
+	if m.filterQuery == "" && m.logLevel == "" {
+		return m.clusters
+	}
+	q := strings.ToLower(m.filterQuery)
+	out := make([]summarizer.LogCluster, 0, len(m.clusters))
+	for _, cl := range m.clusters {
+		if m.logLevel != "" && cl.Severity != m.logLevel {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(cl.Template), q) && !strings.Contains(strings.ToLower(cl.Sample), q) {
+			continue
+		}
+		out = append(out, cl)
+	}
+	return out
+}
+
+func (m Model) filteredLogs() []string {
+	if m.filterQuery == "" && m.logLevel == "" {
+		return m.logs
+	}
+	q := strings.ToLower(m.filterQuery)
+	out := make([]string, 0, len(m.logs))
+	for _, line := range m.logs {
+		if q != "" && !strings.Contains(strings.ToLower(line), q) {
+			continue
+		}
+		if m.logLevel != "" {
+			sev, _ := summarizer.NormalizeLine(line)
+			if sev != m.logLevel {
+				continue
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
 func (m Model) renderLogs(maxLines int) string {
 	s := m.styles
 	tr := m.tr()
@@ -96,24 +135,59 @@ func (m Model) renderLogs(maxLines int) string {
 	if m.flashBtn == "copy-logs-raw" {
 		rawBtn = s.StatusBadge(HealthOK, " "+IconCheck+" Copied All Logs ")
 	}
-	fmt.Fprintf(&b, "%s %s %s  %s\n",
+	var pills strings.Builder
+	if m.logFollow {
+		pills.WriteString(" " + s.StatusBadge(HealthOK, " FOLLOW "))
+	}
+	if m.logTimestamps {
+		pills.WriteString(" " + s.StatusBadge(HealthInfo, " TS "))
+	}
+	if m.logLevel != "" {
+		h := HealthInfo
+		switch m.logLevel {
+		case summarizer.SevError:
+			h = HealthError
+		case summarizer.SevWarn:
+			h = HealthDegraded
+		}
+		pills.WriteString(" " + s.StatusBadge(h, " "+m.logLevel+" "))
+	}
+	clusters := m.filteredClusters()
+	rawLogs := m.filteredLogs()
+
+	fmt.Fprintf(&b, "%s %s %s%s  %s\n",
 		s.Title.Render(tr.LogsTitle),
 		s.Text.Render(c.Name),
-		s.Muted.Render(fmt.Sprintf(tr.LogsRingCount, len(m.logs), len(m.clusters))),
+		s.Muted.Render(fmt.Sprintf(tr.LogsRingCount, len(rawLogs), len(clusters))),
+		pills.String(),
 		zone.Mark("copy-logs-dedup", dedupBtn),
 	)
+	b.WriteString(s.Muted.Render("  F follow · t timestamps · e level · f filter") + "\n")
 
-	if len(m.clusters) == 0 {
+	if len(m.logs) == 0 {
+		if m.detail.ID == c.ID && (m.detail.LogDriver == "none" || m.detail.LogDriver == "awslogs" || m.detail.LogDriver == "gcplogs") {
+			b.WriteString(s.Warn.Render(fmt.Sprintf("Logging driver %q does not support reading logs locally via Docker Engine API.", m.detail.LogDriver)))
+			return b.String()
+		}
+		if m.logFollow {
+			b.WriteString(s.Muted.Render("Waiting for log output…"))
+			return b.String()
+		}
 		b.WriteString(s.Muted.Render(tr.LogsEmpty))
 		return b.String()
 	}
 
-	for i := 0; i < len(m.clusters); i++ {
-		b.WriteString("  " + m.formatCluster(i, m.clusters[i]) + "\n")
+	if len(clusters) == 0 {
+		b.WriteString(s.Muted.Render("No log entries match the active filter/level."))
+		return b.String()
+	}
+
+	for i := 0; i < len(clusters); i++ {
+		b.WriteString("  " + m.formatCluster(i, clusters[i]) + "\n")
 	}
 
 	b.WriteString("\n" + s.Title.Render(tr.LogsRecent) + "  " + zone.Mark("copy-logs-raw", rawBtn) + "\n")
-	for _, line := range m.logs {
+	for _, line := range rawLogs {
 		b.WriteString("  " + s.Muted.Render(line) + "\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -139,7 +213,7 @@ func (m Model) formatCluster(idx int, cl summarizer.LogCluster) string {
 
 func (m Model) visibleClusters() []summarizer.LogCluster {
 	if m.tab == TabLogs {
-		return m.clusters
+		return m.filteredClusters()
 	}
 	if !m.hasPulse {
 		return nil

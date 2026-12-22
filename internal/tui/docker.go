@@ -29,6 +29,21 @@ type TelemetryAPI interface {
 	ContainerLogs(ctx context.Context, idOrName string, tail int) ([]string, error)
 }
 
+// TopAPI optionally exposes running container process listings.
+type TopAPI interface {
+	ContainerTop(ctx context.Context, idOrName string) (titles []string, rows [][]string, err error)
+}
+
+// EventsAPI optionally exposes Docker's real-time /events stream.
+type EventsAPI interface {
+	StreamEvents(ctx context.Context, out chan<- docker.Event) error
+}
+
+// LogStreamAPI optionally exposes live follow log streaming.
+type LogStreamAPI interface {
+	StreamLogs(ctx context.Context, idOrName string, tail int, timestamps bool, out chan<- docker.LogEntry) error
+}
+
 // ActionAPI optionally exposes lifecycle and resource mutation calls.
 type ActionAPI interface {
 	StartContainer(ctx context.Context, id string) error
@@ -57,12 +72,24 @@ type dockerActionMsg struct {
 	err   error
 }
 
+type dockerEventMsg struct {
+	event docker.Event
+	ok    bool
+}
+
+type logEntryMsg struct {
+	seq   int
+	entry docker.LogEntry
+	ok    bool
+}
+
 const (
-	refreshInterval     = 5 * time.Second
-	metricsInterval     = 1 * time.Second
-	requestTimeout      = 5 * time.Second
-	defaultPulseTimeout = 20 * time.Second
-	pulseWorkers        = 8
+	refreshInterval       = 5 * time.Second
+	eventsRefreshInterval = 10 * time.Second
+	metricsInterval       = 1 * time.Second
+	requestTimeout        = 5 * time.Second
+	defaultPulseTimeout   = 20 * time.Second
+	pulseWorkers          = 8
 )
 
 // resourcesMsg carries a full infrastructure snapshot.
@@ -74,15 +101,17 @@ type resourcesMsg struct {
 	err        error
 }
 
-// detailMsg carries the fast inspect and logs result for the selected container
-// (decoupled from slow 1s ContainerStats snapshots).
+// detailMsg carries the fast inspect, logs, and optional top result for the
+// selected container (decoupled from slow 1s ContainerStats snapshots).
 type detailMsg struct {
-	id       string
-	seq      int
-	detail   docker.ContainerDetail
-	logs     []string
-	clusters []summarizer.LogCluster
-	err      error
+	id        string
+	seq       int
+	detail    docker.ContainerDetail
+	logs      []string
+	clusters  []summarizer.LogCluster
+	topTitles []string
+	topRows   [][]string
+	err       error
 }
 
 // pulseMsg carries the deterministic /whatsup report across all containers.
@@ -105,6 +134,55 @@ type metricsSampleMsg struct {
 	stats docker.Stats
 	at    time.Time
 	err   error
+}
+
+func startEventStream(ctx context.Context, api EventsAPI, ch chan docker.Event) {
+	go func() {
+		defer close(ch)
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = api.StreamEvents(ctx, ch)
+			if ctx.Err() != nil {
+				return
+			}
+			t := time.NewTimer(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+	}()
+}
+
+func waitDockerEvent(ch <-chan docker.Event) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ev, ok := <-ch
+		return dockerEventMsg{event: ev, ok: ok}
+	}
+}
+
+func startLogStream(ctx context.Context, api LogStreamAPI, id string, tail int, timestamps bool, ch chan docker.LogEntry) {
+	go func() {
+		defer close(ch)
+		_ = api.StreamLogs(ctx, id, tail, timestamps, ch)
+	}()
+}
+
+func waitLogEntry(seq int, ch <-chan docker.LogEntry) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		entry, ok := <-ch
+		return logEntryMsg{seq: seq, entry: entry, ok: ok}
+	}
 }
 
 // fetchResources lists containers, networks, volumes, and images concurrently
@@ -147,8 +225,8 @@ func fetchResources(parent context.Context, api DockerAPI) tea.Cmd {
 	}
 }
 
-// fetchDetail inspects a single container and fetches its logs concurrently,
-// decoupled from slow 1-second ContainerStats calls.
+// fetchDetail inspects a single container and fetches its logs (and optional
+// top processes when running) concurrently, decoupled from slow 1s stats calls.
 func fetchDetail(parent context.Context, api DockerAPI, id string, seq int) tea.Cmd {
 	if api == nil || id == "" {
 		return nil
@@ -161,7 +239,16 @@ func fetchDetail(parent context.Context, api DockerAPI, id string, seq int) tea.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			msg.detail, msg.err = api.InspectContainer(ctx, id)
+			d, err := api.InspectContainer(ctx, id)
+			msg.detail, msg.err = d, err
+			if err == nil && d.Running {
+				if topAPI, ok := api.(TopAPI); ok {
+					titles, rows, terr := topAPI.ContainerTop(ctx, id)
+					if terr == nil {
+						msg.topTitles, msg.topRows = titles, rows
+					}
+				}
+			}
 		}()
 		if tel, ok := api.(TelemetryAPI); ok {
 			wg.Add(1)
@@ -277,8 +364,11 @@ func runPulseWithOptions(parent context.Context, api DockerAPI, containers []doc
 	}
 }
 
-func scheduleRefresh() tea.Cmd {
-	return tea.Tick(refreshInterval, func(time.Time) tea.Msg { return refreshTickMsg{} })
+func scheduleRefresh(interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		interval = refreshInterval
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg { return refreshTickMsg{} })
 }
 
 func scheduleMetrics(interval time.Duration) tea.Cmd {

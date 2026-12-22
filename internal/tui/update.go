@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	zone "github.com/lrstanley/bubblezone"
 
+	"github.com/CarlosArguelloDev/okshield/internal/docker"
 	"github.com/CarlosArguelloDev/okshield/internal/summarizer"
 )
 
@@ -25,17 +27,55 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case refreshTickMsg:
 		var cmds []tea.Cmd
-		cmds = append(cmds, scheduleRefresh())
+		cmds = append(cmds, scheduleRefresh(m.refreshInterval))
 		if !m.resourcesInFlight && m.api != nil {
 			m.resourcesInFlight = true
 			cmds = append(cmds, fetchResources(m.ctx, m.api))
 		}
-		if !m.detailInFlight {
+		if !m.detailInFlight && !m.logFollow {
 			if cmd := m.detailCmd(); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
 		}
 		return m, tea.Batch(cmds...)
+
+	case dockerEventMsg:
+		if !msg.ok {
+			return m, nil
+		}
+		var cmds []tea.Cmd
+		if m.eventCh != nil {
+			cmds = append(cmds, waitDockerEvent(m.eventCh))
+		}
+		if !m.resourcesInFlight && m.api != nil {
+			m.resourcesInFlight = true
+			cmds = append(cmds, fetchResources(m.ctx, m.api))
+		}
+		if sel, ok := m.selectedContainer(); ok && msg.event.Type == "container" && msg.event.ActorID == sel.ID && !m.detailInFlight {
+			if cmd := m.detailCmd(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
+
+	case logEntryMsg:
+		if msg.seq != m.logStreamSeq {
+			return m, nil
+		}
+		if !msg.ok {
+			m.stopLogStream()
+			m.status = "log stream ended"
+			return m, nil
+		}
+		m.logs = append(m.logs, msg.entry.Line)
+		if len(m.logs) > docker.MaxLogLines {
+			m.logs = m.logs[len(m.logs)-docker.MaxLogLines:]
+		}
+		m.clusters = summarizer.ClusterLogs(m.logs)
+		if m.tab == TabLogs {
+			m.mainScroll = m.maxMainScroll()
+		}
+		return m, waitLogEntry(msg.seq, m.logCh)
 
 	case metricsTickMsg:
 		if m.metricsInFlight {
@@ -65,7 +105,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.detailInFlight = false
 		if c, ok := m.selectedContainer(); ok && c.ID == msg.id {
-			m.detail, m.logs, m.clusters, m.detailErr = msg.detail, msg.logs, msg.clusters, msg.err
+			m.detail, m.detailErr = msg.detail, msg.err
+			m.topTitles, m.topRows = msg.topTitles, msg.topRows
+			if !m.logFollow {
+				m.logs, m.clusters = msg.logs, msg.clusters
+			}
 		}
 		return m, nil
 
@@ -94,6 +138,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.focus == FocusCommand {
 			return m.updateCommandBar(msg)
+		}
+		if m.focus == FocusFilter {
+			return m.updateFilterBar(msg)
 		}
 		if m.pendingConfirm != "" {
 			return m.updateConfirmKey(msg)
@@ -161,21 +208,83 @@ func (m Model) updateConfirmKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.status = "action cancelled"
 		return m, nil
 	case "left", "h":
-		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks && m.cursor >= 0 && m.cursor < len(m.networks) {
-			attached := m.networkContainers(m.networks[m.cursor])
-			if len(attached) > 1 {
-				m.disconnectIdx = (m.disconnectIdx + len(attached) - 1) % len(attached)
+		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks {
+			nets := m.filteredNetworks()
+			if m.cursor >= 0 && m.cursor < len(nets) {
+				attached := m.networkContainers(nets[m.cursor])
+				if len(attached) > 1 {
+					m.disconnectIdx = (m.disconnectIdx + len(attached) - 1) % len(attached)
+				}
 			}
 		}
 	case "right", "l":
-		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks && m.cursor >= 0 && m.cursor < len(m.networks) {
-			attached := m.networkContainers(m.networks[m.cursor])
-			if len(attached) > 1 {
-				m.disconnectIdx = (m.disconnectIdx + 1) % len(attached)
+		if m.pendingConfirm == "act-disconnect" && m.view == ViewNetworks {
+			nets := m.filteredNetworks()
+			if m.cursor >= 0 && m.cursor < len(nets) {
+				attached := m.networkContainers(nets[m.cursor])
+				if len(attached) > 1 {
+					m.disconnectIdx = (m.disconnectIdx + 1) % len(attached)
+				}
 			}
 		}
 	}
 	return m, nil
+}
+
+func (m Model) updateFilterBar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.filterInput.Reset()
+		m.filterInput.Blur()
+		m.filterQuery = ""
+		m.focus = FocusSidebar
+		m.cursor = 0
+		m.clampCursor()
+		m.status = "filter cleared"
+		return m, nil
+	case "enter":
+		m.filterInput.Blur()
+		m.filterQuery = strings.TrimSpace(m.filterInput.Value())
+		m.focus = FocusSidebar
+		m.cursor = 0
+		m.clampCursor()
+		if m.filterQuery != "" {
+			m.status = "filter: " + m.filterQuery
+		} else {
+			m.status = "filter cleared"
+		}
+		return m, m.detailCmd()
+	}
+	var c tea.Cmd
+	m.filterInput, c = m.filterInput.Update(msg)
+	m.filterQuery = strings.TrimSpace(m.filterInput.Value())
+	m.cursor = 0
+	m.clampCursor()
+	return m, c
+}
+
+func (m *Model) startFollowForSelected() tea.Cmd {
+	c, ok := m.selectedContainer()
+	if !ok {
+		return nil
+	}
+	streamAPI, ok := m.api.(LogStreamAPI)
+	if !ok {
+		m.status = "live log stream unavailable"
+		return nil
+	}
+	m.stopLogStream()
+	ctx, cancel := context.WithCancel(m.ctx)
+	ch := make(chan docker.LogEntry, 64)
+	m.logStreamSeq++
+	m.logStreamCancel = cancel
+	m.logCh = ch
+	m.logFollow = true
+	m.logs = nil
+	m.clusters = nil
+	m.status = "following logs: " + c.Name
+	startLogStream(ctx, streamAPI, c.ID, 100, m.logTimestamps, ch)
+	return waitLogEntry(m.logStreamSeq, ch)
 }
 
 func (m Model) updateCommandBar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -213,6 +322,53 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.input.SetValue("/")
 		m.input.CursorEnd()
 		return m, m.input.Focus()
+	case "f":
+		m.focus = FocusFilter
+		m.filterInput.SetValue(m.filterQuery)
+		m.filterInput.CursorEnd()
+		return m, m.filterInput.Focus()
+	case "e":
+		if m.tab == TabLogs {
+			switch m.logLevel {
+			case "":
+				m.logLevel = summarizer.SevError
+			case summarizer.SevError:
+				m.logLevel = summarizer.SevWarn
+			case summarizer.SevWarn:
+				m.logLevel = summarizer.SevInfo
+			default:
+				m.logLevel = ""
+			}
+			m.mainScroll = 0
+			if m.logLevel == "" {
+				m.status = "log level: ALL"
+			} else {
+				m.status = "log level: " + m.logLevel
+			}
+			return m, nil
+		}
+	case "F":
+		if m.tab == TabLogs {
+			if m.logFollow {
+				m.stopLogStream()
+				m.status = "log follow stopped"
+				return m, m.detailCmd()
+			}
+			return m, m.startFollowForSelected()
+		}
+	case "t":
+		if m.tab == TabLogs {
+			m.logTimestamps = !m.logTimestamps
+			if m.logFollow {
+				return m, m.startFollowForSelected()
+			}
+			if m.logTimestamps {
+				m.status = "log timestamps enabled (follow mode)"
+			} else {
+				m.status = "log timestamps disabled"
+			}
+			return m, nil
+		}
 	case "?":
 		return m.dispatch(Command{Kind: CmdWhatsup, Name: "whatsup"})
 	case "m", " ":
@@ -280,6 +436,9 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.tab == TabLogs && m.logFollow {
+			m.stopLogStream()
+		}
 		m.tab = (m.tab + tabCount - 1) % tabCount
 		m.mainScroll = 0
 	case "right", "l":
@@ -289,6 +448,9 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.actionCursor = (m.actionCursor + 1) % len(specs)
 			}
 			return m, nil
+		}
+		if m.tab == TabLogs && m.logFollow {
+			m.stopLogStream()
 		}
 		m.tab = (m.tab + 1) % tabCount
 		m.mainScroll = 0
@@ -377,6 +539,7 @@ func (m Model) copyCurrentShortcut() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) resetSelectionState() {
+	m.stopLogStream()
 	m.mainScroll = 0
 	m.metaScroll = 0
 	m.actionCursor = 0
@@ -386,6 +549,8 @@ func (m *Model) resetSelectionState() {
 	m.detailErr = nil
 	m.logs = nil
 	m.clusters = nil
+	m.topTitles = nil
+	m.topRows = nil
 }
 
 func (m Model) analyzeOpts() summarizer.AnalyzeOptions {
@@ -409,7 +574,7 @@ func (m Model) applyResources(msg resourcesMsg) (tea.Model, tea.Cmd) {
 	m.containers, m.networks, m.volumes, m.images = msg.containers, msg.networks, msg.volumes, msg.images
 
 	if hadPrev {
-		for i, c := range m.containers {
+		for i, c := range m.filteredContainers() {
 			if c.ID == prev.ID {
 				m.cursor = i + 1
 				break
@@ -429,6 +594,7 @@ func (m Model) applyResources(msg resourcesMsg) (tea.Model, tea.Cmd) {
 func (m Model) dispatch(c Command) (tea.Model, tea.Cmd) {
 	switch c.Kind {
 	case CmdWhatsup:
+		m.stopLogStream()
 		m.tab = TabSummary
 		m.status = "running deterministic summary (/whatsup)…"
 		return m, runPulseWithOptions(m.ctx, m.api, m.containers, m.pulseTimeout, m.analyzeOpts())
@@ -437,7 +603,20 @@ func (m Model) dispatch(c Command) (tea.Model, tea.Cmd) {
 		m.cursor = 0
 		m.focus = FocusSidebar
 		m.resetSelectionState()
+		m.clampCursor()
 		m.status = "view: " + m.view.String()
+		return m, m.detailCmd()
+	case CmdFilter:
+		q := strings.TrimSpace(strings.Join(c.Args, " "))
+		m.filterQuery = q
+		m.filterInput.SetValue(q)
+		m.cursor = 0
+		m.clampCursor()
+		if q == "" {
+			m.status = "filter cleared"
+		} else {
+			m.status = "filter: " + q
+		}
 		return m, m.detailCmd()
 	case CmdHelp:
 		m.showHelp = true
@@ -540,6 +719,9 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 	for t := Tab(0); t < tabCount; t++ {
 		if zone.Get(fmt.Sprintf("tab-%d", t)).InBounds(msg) {
+			if m.tab == TabLogs && t != TabLogs && m.logFollow {
+				m.stopLogStream()
+			}
 			m.tab = t
 			m.mainScroll = 0
 			m.focus = FocusMain
@@ -558,7 +740,7 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.view == ViewContainers {
-		for i, c := range m.containers {
+		for i, c := range m.filteredContainers() {
 			if zone.Get(fmt.Sprintf("container-%s", c.ID)).InBounds(msg) {
 				m.cursor = i + 1
 				m.focus = FocusSidebar

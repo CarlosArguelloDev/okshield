@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +65,7 @@ const (
 	FocusProcesses
 	FocusMetadata
 	FocusCommand
+	FocusFilter
 )
 
 const focusPaneCount = 4
@@ -140,6 +142,8 @@ type Model struct {
 	stats      docker.Stats
 	logs       []string
 	clusters   []summarizer.LogCluster
+	topTitles  []string
+	topRows    [][]string
 	detailErr  error
 	history    map[string]*MetricSeries
 	cpuBar     progress.Model
@@ -156,7 +160,19 @@ type Model struct {
 	detailCancel      context.CancelFunc
 	metricsCancel     context.CancelFunc
 
+	refreshInterval time.Duration
+	eventCh         chan docker.Event
+
+	logFollow       bool
+	logTimestamps   bool
+	logStreamSeq    int
+	logStreamCancel context.CancelFunc
+	logCh           chan docker.LogEntry
+	logLevel        string // "", "ERROR", "WARN", "INFO"
+
 	input          textinput.Model
+	filterInput    textinput.Model
+	filterQuery    string
 	status         string
 	toast          string
 	flashBtn       string
@@ -188,6 +204,11 @@ func New(opts Options) Model {
 	ti.Placeholder = "type /help to see commands"
 	ti.CharLimit = 128
 
+	fi := textinput.New()
+	fi.Prompt = "filter: "
+	fi.Placeholder = "substring…"
+	fi.CharLimit = 64
+
 	host, err := os.Hostname()
 	if err != nil {
 		host = "unknown"
@@ -196,6 +217,8 @@ func New(opts Options) Model {
 	s := DefaultStyles()
 	ti.PromptStyle = s.Prompt
 	ti.PlaceholderStyle = s.Muted
+	fi.PromptStyle = s.Key
+	fi.PlaceholderStyle = s.Muted
 
 	cpuBar := progress.New(
 		progress.WithSolidFill(string(ColorFocus)),
@@ -208,6 +231,13 @@ func New(opts Options) Model {
 		progress.WithWidth(14),
 	)
 
+	rInterval := refreshInterval
+	var evCh chan docker.Event
+	if _, ok := opts.Docker.(EventsAPI); ok {
+		rInterval = eventsRefreshInterval
+		evCh = make(chan docker.Event, 32)
+	}
+
 	return Model{
 		styles:            s,
 		ctx:               opts.Ctx,
@@ -218,19 +248,33 @@ func New(opts Options) Model {
 		cpuThreshold:      opts.CPUThreshold,
 		memThreshold:      opts.MemThreshold,
 		pulseTimeout:      opts.PulseTimeout,
+		refreshInterval:   rInterval,
+		eventCh:           evCh,
 		hostname:          host,
 		history:           make(map[string]*MetricSeries),
 		cpuBar:            cpuBar,
 		memBar:            memBar,
 		input:             ti,
+		filterInput:       fi,
 		status:            "connecting to docker…",
 		resourcesInFlight: opts.Docker != nil,
 	}
 }
 
-// Init starts background ticks and the first infrastructure snapshot.
+// Init starts background ticks, optional /events stream, and the first snapshot.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(sampleMem(), scheduleRefresh(), scheduleMetrics(m.metricsInterval), textinput.Blink, fetchResources(m.ctx, m.api))
+	cmds := []tea.Cmd{
+		sampleMem(),
+		scheduleRefresh(m.refreshInterval),
+		scheduleMetrics(m.metricsInterval),
+		textinput.Blink,
+		fetchResources(m.ctx, m.api),
+	}
+	if evAPI, ok := m.api.(EventsAPI); ok && m.eventCh != nil {
+		startEventStream(m.ctx, evAPI, m.eventCh)
+		cmds = append(cmds, waitDockerEvent(m.eventCh))
+	}
+	return tea.Batch(cmds...)
 }
 
 // sampleMem schedules the next self-memory sample. runtime.ReadMemStats is
@@ -243,31 +287,93 @@ func sampleMem() tea.Cmd {
 	})
 }
 
+func (m Model) filteredContainers() []docker.Container {
+	if m.filterQuery == "" {
+		return m.containers
+	}
+	q := strings.ToLower(m.filterQuery)
+	out := make([]docker.Container, 0, len(m.containers))
+	for _, c := range m.containers {
+		if strings.Contains(strings.ToLower(c.Name), q) ||
+			strings.Contains(strings.ToLower(c.Image), q) ||
+			strings.Contains(strings.ToLower(c.ComposeProject), q) ||
+			strings.Contains(strings.ToLower(c.ComposeService), q) ||
+			strings.Contains(strings.ToLower(c.State), q) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (m Model) filteredNetworks() []docker.Network {
+	if m.filterQuery == "" {
+		return m.networks
+	}
+	q := strings.ToLower(m.filterQuery)
+	out := make([]docker.Network, 0, len(m.networks))
+	for _, n := range m.networks {
+		if strings.Contains(strings.ToLower(n.Name), q) || strings.Contains(strings.ToLower(n.Driver), q) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (m Model) filteredVolumes() []docker.Volume {
+	if m.filterQuery == "" {
+		return m.volumes
+	}
+	q := strings.ToLower(m.filterQuery)
+	out := make([]docker.Volume, 0, len(m.volumes))
+	for _, v := range m.volumes {
+		if strings.Contains(strings.ToLower(v.Name), q) || strings.Contains(strings.ToLower(v.Driver), q) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (m Model) filteredImages() []docker.Image {
+	if m.filterQuery == "" {
+		return m.images
+	}
+	q := strings.ToLower(m.filterQuery)
+	out := make([]docker.Image, 0, len(m.images))
+	for _, img := range m.images {
+		if strings.Contains(strings.ToLower(img.DisplayName()), q) || strings.Contains(strings.ToLower(img.ShortID()), q) {
+			out = append(out, img)
+		}
+	}
+	return out
+}
+
 // itemCount returns the number of rows in the active sidebar view.
 // In ViewContainers, row 0 is the "General" (all containers) option when containers exist.
 func (m Model) itemCount() int {
 	switch m.view {
 	case ViewNetworks:
-		return len(m.networks)
+		return len(m.filteredNetworks())
 	case ViewVolumes:
-		return len(m.volumes)
+		return len(m.filteredVolumes())
 	case ViewImages:
-		return len(m.images)
+		return len(m.filteredImages())
 	default:
-		if len(m.containers) == 0 {
+		cs := m.filteredContainers()
+		if len(cs) == 0 {
 			return 0
 		}
-		return len(m.containers) + 1
+		return len(cs) + 1
 	}
 }
 
 // selectedContainer returns the highlighted container, if any.
 // Row 0 in ViewContainers represents "General" (all containers).
 func (m Model) selectedContainer() (docker.Container, bool) {
-	if m.view != ViewContainers || m.cursor <= 0 || m.cursor > len(m.containers) {
+	cs := m.filteredContainers()
+	if m.view != ViewContainers || m.cursor <= 0 || m.cursor > len(cs) {
 		return docker.Container{}, false
 	}
-	return m.containers[m.cursor-1], true
+	return cs[m.cursor-1], true
 }
 
 // clampCursor keeps the cursor inside the active list.
@@ -282,7 +388,17 @@ func (m *Model) clampCursor() {
 
 const maxHistoryContainers = 128
 
+func (m *Model) stopLogStream() {
+	if m.logStreamCancel != nil {
+		m.logStreamCancel()
+		m.logStreamCancel = nil
+	}
+	m.logCh = nil
+	m.logFollow = false
+}
+
 func (m *Model) cancelSelectionRequests() {
+	m.stopLogStream()
 	if m.detailCancel != nil {
 		m.detailCancel()
 		m.detailCancel = nil
