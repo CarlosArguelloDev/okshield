@@ -22,13 +22,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, sampleMem()
 
 	case refreshTickMsg:
-		return m, tea.Batch(fetchResources(m.ctx, m.api), m.detailCmd())
+		var cmds []tea.Cmd
+		cmds = append(cmds, scheduleRefresh())
+		if !m.resourcesInFlight && m.api != nil {
+			m.resourcesInFlight = true
+			cmds = append(cmds, fetchResources(m.ctx, m.api))
+		}
+		if !m.detailInFlight {
+			if cmd := m.detailCmd(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+		return m, tea.Batch(cmds...)
 
 	case metricsTickMsg:
+		if m.metricsInFlight {
+			return m, scheduleMetrics()
+		}
 		return m, tea.Batch(scheduleMetrics(), m.metricsCmd())
 
 	case metricsSampleMsg:
-		if msg.err == nil {
+		if msg.seq == m.metricsSeq || m.metricsSeq == 0 {
+			m.metricsInFlight = false
+		}
+		if msg.err == nil && (msg.seq == m.metricsSeq || m.metricsSeq == 0) {
 			m.recordMetrics(msg.id, msg.stats, msg.at)
 			if c, ok := m.selectedContainer(); (ok && c.ID == msg.id) || !ok {
 				m.stats = msg.stats
@@ -37,14 +54,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case resourcesMsg:
+		m.resourcesInFlight = false
 		return m.applyResources(msg)
 
 	case detailMsg:
-		if msg.err == nil && msg.detail.Running {
-			m.recordMetrics(msg.id, msg.stats, time.Now())
+		if msg.seq != 0 && msg.seq != m.detailSeq {
+			return m, nil
 		}
+		m.detailInFlight = false
 		if c, ok := m.selectedContainer(); ok && c.ID == msg.id {
-			m.detail, m.stats, m.logs, m.clusters, m.detailErr = msg.detail, msg.stats, msg.logs, msg.clusters, msg.err
+			m.detail, m.logs, m.clusters, m.detailErr = msg.detail, msg.logs, msg.clusters, msg.err
 		}
 		return m, nil
 
@@ -55,12 +74,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.pulse = msg.report
 		m.hasPulse = true
-		m.status = fmt.Sprintf("/whatsup ready · %d ok · %d warn · %d err",
-			msg.report.Running, msg.report.Degraded, msg.report.Failed)
+		m.status = fmt.Sprintf("/whatsup ready · %d ok · %d warn · %d err · %d stop",
+			msg.report.Running, msg.report.Degraded, msg.report.Failed, msg.report.Stopped)
+		if msg.partialErrors > 0 {
+			m.status += fmt.Sprintf(" (%d partial errors)", msg.partialErrors)
+		}
 		return m, nil
 
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
+			m.cancelSelectionRequests()
 			return m, tea.Quit
 		}
 		if m.showHelp {
@@ -102,13 +125,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toast = IconCheck + " " + truncate(msg.label, 32)
 		}
 		m.status = m.toast
-		return m, tea.Batch(
-			fetchResources(m.ctx, m.api),
-			m.detailCmd(),
-			tea.Tick(toastDuration, func(time.Time) tea.Msg {
-				return clipboardClearMsg{seq: seq}
-			}),
-		)
+		var cmds []tea.Cmd
+		if !m.resourcesInFlight && m.api != nil {
+			m.resourcesInFlight = true
+			cmds = append(cmds, fetchResources(m.ctx, m.api))
+		}
+		cmds = append(cmds, m.detailCmd(), tea.Tick(toastDuration, func(time.Time) tea.Msg {
+			return clipboardClearMsg{seq: seq}
+		}))
+		return m, tea.Batch(cmds...)
 	}
 	return m, nil
 }
@@ -141,6 +166,7 @@ func (m Model) updateCommandBar(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q":
+		m.cancelSelectionRequests()
 		return m, tea.Quit
 	case "/", ":":
 		m.focus = FocusCommand
@@ -193,10 +219,7 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		default:
 			if m.cursor > 0 {
 				m.cursor--
-				m.mainScroll = 0
-				m.metaScroll = 0
-				m.pendingConfirm = ""
-				m.pendingLabel = ""
+				m.resetSelectionState()
 				return m, tea.Batch(m.detailCmd(), m.metricsCmd())
 			}
 		}
@@ -219,10 +242,7 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		default:
 			if m.cursor < m.itemCount()-1 {
 				m.cursor++
-				m.mainScroll = 0
-				m.metaScroll = 0
-				m.pendingConfirm = ""
-				m.pendingLabel = ""
+				m.resetSelectionState()
 				return m, tea.Batch(m.detailCmd(), m.metricsCmd())
 			}
 		}
@@ -230,12 +250,22 @@ func (m Model) updateNavigation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// applyResources stores a fresh snapshot and schedules the next refresh.
+func (m *Model) resetSelectionState() {
+	m.mainScroll = 0
+	m.metaScroll = 0
+	m.pendingConfirm = ""
+	m.pendingLabel = ""
+	m.detailErr = nil
+	m.logs = nil
+	m.clusters = nil
+}
+
+// applyResources stores a fresh snapshot without starting extra refresh loops.
 func (m Model) applyResources(msg resourcesMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		m.docker = ConnDown
 		m.status = "docker: " + msg.err.Error()
-		return m, scheduleRefresh()
+		return m, nil
 	}
 	prev, hadPrev := m.selectedContainer()
 	first := m.docker != ConnUp
@@ -252,12 +282,11 @@ func (m Model) applyResources(msg resourcesMsg) (tea.Model, tea.Cmd) {
 	}
 	m.clampCursor()
 
-	var cmd tea.Cmd
 	if first {
 		m.status = fmt.Sprintf("docker connected · %d containers", len(m.containers))
-		cmd = tea.Batch(m.detailCmd(), m.metricsCmd(), runPulse(m.ctx, m.api, m.containers))
+		return m, tea.Batch(m.detailCmd(), m.metricsCmd(), runPulse(m.ctx, m.api, m.containers, defaultPulseTimeout))
 	}
-	return m, tea.Batch(cmd, scheduleRefresh())
+	return m, nil
 }
 
 // dispatch executes a parsed command asynchronously.
@@ -266,17 +295,17 @@ func (m Model) dispatch(c Command) (tea.Model, tea.Cmd) {
 	case CmdWhatsup:
 		m.tab = TabSummary
 		m.status = "running deterministic summary (/whatsup)…"
-		return m, runPulse(m.ctx, m.api, m.containers)
+		return m, runPulse(m.ctx, m.api, m.containers, defaultPulseTimeout)
 	case CmdContainers, CmdNetworks, CmdVolumes, CmdImages:
 		m.view = View(c.Kind - CmdContainers)
 		m.cursor = 0
-		m.pendingConfirm = ""
-		m.pendingLabel = ""
+		m.resetSelectionState()
 		m.status = "view: " + m.view.String()
 		return m, m.detailCmd()
 	case CmdHelp:
 		m.showHelp = true
 	case CmdQuit:
+		m.cancelSelectionRequests()
 		return m, tea.Quit
 	default:
 		if c.Raw == "" || c.Raw == "/" {
@@ -368,6 +397,7 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.input.CursorEnd()
 		return m, m.input.Focus()
 	case zone.Get("action-quit").InBounds(msg):
+		m.cancelSelectionRequests()
 		return m, tea.Quit
 	}
 
@@ -395,10 +425,7 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if zone.Get(fmt.Sprintf("container-%s", c.ID)).InBounds(msg) {
 				m.cursor = i + 1
 				m.focus = FocusSidebar
-				m.mainScroll = 0
-				m.metaScroll = 0
-				m.pendingConfirm = ""
-				m.pendingLabel = ""
+				m.resetSelectionState()
 				return m, tea.Batch(m.detailCmd(), m.metricsCmd())
 			}
 		}
@@ -408,10 +435,7 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if zone.Get(fmt.Sprintf("row-%d", i)).InBounds(msg) {
 			m.cursor = i
 			m.focus = FocusSidebar
-			m.mainScroll = 0
-			m.metaScroll = 0
-			m.pendingConfirm = ""
-			m.pendingLabel = ""
+			m.resetSelectionState()
 			return m, tea.Batch(m.detailCmd(), m.metricsCmd())
 		}
 	}
@@ -501,18 +525,12 @@ func (m Model) handleMouseWheel(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if zone.Get(zonePaneBrowser).InBounds(msg) || zone.Get(zonePaneSidebar).InBounds(msg) {
 		if up && m.cursor > 0 {
 			m.cursor--
-			m.mainScroll = 0
-			m.metaScroll = 0
-			m.pendingConfirm = ""
-			m.pendingLabel = ""
+			m.resetSelectionState()
 			return m, tea.Batch(m.detailCmd(), m.metricsCmd())
 		}
 		if !up && m.cursor < m.itemCount()-1 {
 			m.cursor++
-			m.mainScroll = 0
-			m.metaScroll = 0
-			m.pendingConfirm = ""
-			m.pendingLabel = ""
+			m.resetSelectionState()
 			return m, tea.Batch(m.detailCmd(), m.metricsCmd())
 		}
 		return m, nil

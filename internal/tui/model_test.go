@@ -258,7 +258,7 @@ func TestResourcesAndDetailsRender(t *testing.T) {
 	m, _ = model.Update(res)
 	model = m.(Model)
 
-	pmsg := runPulse(context.Background(), fd, fd.containers)()
+	pmsg := runPulse(context.Background(), fd, fd.containers, defaultPulseTimeout)()
 	m, _ = model.Update(pmsg)
 	model = m.(Model)
 	// Row 0 is "General" (all containers): summary must show both "api" and "worker".
@@ -268,7 +268,7 @@ func TestResourcesAndDetailsRender(t *testing.T) {
 
 	// Move cursor down to row 1 ("api") and fetch its detail.
 	model = key(model, "j")
-	det := fetchDetail(context.Background(), fd, "11111111111122222222")()
+	det := fetchDetail(context.Background(), fd, "11111111111122222222", 1)()
 	m, _ = model.Update(det)
 	model = m.(Model)
 
@@ -534,5 +534,98 @@ func TestCopyToClipboardZones(t *testing.T) {
 	}
 	if len(ops) != 2 || ops[0] != "restart:11111111111122222222" || ops[1] != "rm:11111111111122222222" {
 		t.Errorf("recorded ops = %v", ops)
+	}
+}
+
+type slowPulseDocker struct {
+	fakeDocker
+	delay time.Duration
+}
+
+func (s slowPulseDocker) InspectContainer(_ context.Context, id string) (docker.ContainerDetail, error) {
+	time.Sleep(s.delay)
+	return docker.ContainerDetail{Container: docker.Container{ID: id, Name: "c-" + id, State: "running"}, Running: true}, nil
+}
+
+func (s slowPulseDocker) ContainerStats(context.Context, string) (docker.Stats, error) {
+	time.Sleep(s.delay)
+	return docker.Stats{CPUPercent: 10}, nil
+}
+
+func (s slowPulseDocker) ContainerLogs(context.Context, string, int) ([]string, error) {
+	time.Sleep(s.delay)
+	return []string{"INFO ok"}, nil
+}
+
+func TestNoDuplicateRefreshLoop(t *testing.T) {
+	fd := fakeDocker{
+		containers: []docker.Container{{ID: "c1", Name: "api", State: "running"}},
+	}
+	m := sized(t)
+	m.api = fd
+	m.docker = ConnUp
+
+	// First dockerActionMsg should return a cmd batch that does NOT produce refreshTickMsg.
+	out, cmd := m.Update(dockerActionMsg{label: "Restarted api", btnID: "act-restart"})
+	model := out.(Model)
+	if !model.resourcesInFlight {
+		t.Errorf("expected resourcesInFlight=true after dockerActionMsg")
+	}
+	if cmd == nil {
+		t.Fatal("expected cmd after dockerActionMsg")
+	}
+	// applyResources must return nil cmd once already connected (no new scheduleRefresh).
+	out, resCmd := model.Update(resourcesMsg{containers: fd.containers})
+	model = out.(Model)
+	if model.resourcesInFlight {
+		t.Errorf("expected resourcesInFlight=false after resourcesMsg")
+	}
+	if resCmd != nil {
+		t.Errorf("expected nil cmd from subsequent applyResources to prevent duplicate refresh loops")
+	}
+}
+
+func TestRunPulseConcurrentPool(t *testing.T) {
+	containers := make([]docker.Container, 16)
+	for i := range containers {
+		containers[i] = docker.Container{ID: string(rune('a' + i)), Name: "svc", State: "running"}
+	}
+	api := slowPulseDocker{fakeDocker: fakeDocker{containers: containers}, delay: 30 * time.Millisecond}
+	start := time.Now()
+	msg := runPulse(context.Background(), api, containers, 5*time.Second)()
+	elapsed := time.Since(start)
+	pm, ok := msg.(pulseMsg)
+	if !ok || pm.err != nil {
+		t.Fatalf("unexpected pulseMsg: %#v", msg)
+	}
+	if pm.report.Total != 16 || pm.report.Running != 16 {
+		t.Fatalf("unexpected report: %+v", pm.report)
+	}
+	// Sequential would take 16 * 3 * 30ms = 1440ms; concurrent pool (8 workers) should finish well under 300ms.
+	if elapsed > 300*time.Millisecond {
+		t.Errorf("runPulse took %v, expected < 300ms with concurrent worker pool", elapsed)
+	}
+}
+
+func TestRecordMetricsEviction(t *testing.T) {
+	m := sized(t)
+	now := time.Now()
+	m.containers = []docker.Container{{ID: "keep-me", State: "running"}}
+	for i := 0; i < maxHistoryContainers; i++ {
+		id := string(rune('a'+(i%26))) + string(rune('0'+(i/26)))
+		if i == 5 {
+			id = "keep-me"
+		}
+		m.recordMetrics(id, docker.Stats{CPUPercent: float64(i)}, now.Add(time.Duration(i)*time.Second))
+	}
+	m.recordMetrics("brand-new", docker.Stats{CPUPercent: 99}, now.Add(10*time.Minute))
+	if _, ok := m.history["keep-me"]; !ok {
+		t.Errorf("live container history was wiped")
+	}
+	if len(m.history) < 2 {
+		t.Errorf("expected targeted eviction, not clear-all; len=%d", len(m.history))
+	}
+	if _, ok := m.history["brand-new"]; !ok {
+		t.Errorf("new container sample missing")
 	}
 }

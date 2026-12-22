@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -49,9 +51,11 @@ type dockerActionMsg struct {
 }
 
 const (
-	refreshInterval = 3 * time.Second
-	metricsInterval = 1 * time.Second
-	requestTimeout  = 3 * time.Second
+	refreshInterval     = 5 * time.Second
+	metricsInterval     = 1 * time.Second
+	requestTimeout      = 5 * time.Second
+	defaultPulseTimeout = 20 * time.Second
+	pulseWorkers        = 8
 )
 
 // resourcesMsg carries a full infrastructure snapshot.
@@ -63,11 +67,12 @@ type resourcesMsg struct {
 	err        error
 }
 
-// detailMsg carries the inspect, stats and logs result for the selected container.
+// detailMsg carries the fast inspect and logs result for the selected container
+// (decoupled from slow 1s ContainerStats snapshots).
 type detailMsg struct {
 	id       string
+	seq      int
 	detail   docker.ContainerDetail
-	stats    docker.Stats
 	logs     []string
 	clusters []summarizer.LogCluster
 	err      error
@@ -75,25 +80,28 @@ type detailMsg struct {
 
 // pulseMsg carries the deterministic /whatsup report across all containers.
 type pulseMsg struct {
-	report summarizer.Report
-	err    error
+	report        summarizer.Report
+	partialErrors int
+	err           error
 }
 
 // refreshTickMsg triggers the next periodic snapshot.
 type refreshTickMsg struct{}
 
-// metricsTickMsg triggers the asynchronous 1.5s live metrics sample.
+// metricsTickMsg triggers the asynchronous live metrics sample.
 type metricsTickMsg struct{}
 
 // metricsSampleMsg carries a live stats sample for a container.
 type metricsSampleMsg struct {
 	id    string
+	seq   int
 	stats docker.Stats
 	at    time.Time
 	err   error
 }
 
-// fetchResources lists containers, networks and volumes off the UI goroutine.
+// fetchResources lists containers, networks, volumes, and images concurrently
+// off the UI goroutine.
 func fetchResources(parent context.Context, api DockerAPI) tea.Cmd {
 	if api == nil {
 		return nil
@@ -102,55 +110,80 @@ func fetchResources(parent context.Context, api DockerAPI) tea.Cmd {
 		ctx, cancel := context.WithTimeout(parent, requestTimeout)
 		defer cancel()
 		var m resourcesMsg
-		if m.containers, m.err = api.ListContainers(ctx); m.err != nil {
-			return m
+		var cErr, nErr, vErr, iErr error
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			m.containers, cErr = api.ListContainers(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			m.networks, nErr = api.ListNetworks(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			m.volumes, vErr = api.ListVolumes(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			m.images, iErr = api.ListImages(ctx)
+		}()
+		wg.Wait()
+		for _, err := range []error{cErr, nErr, vErr, iErr} {
+			if err != nil {
+				m.err = err
+				break
+			}
 		}
-		if m.networks, m.err = api.ListNetworks(ctx); m.err != nil {
-			return m
-		}
-		if m.volumes, m.err = api.ListVolumes(ctx); m.err != nil {
-			return m
-		}
-		m.images, m.err = api.ListImages(ctx)
 		return m
 	}
 }
 
-// fetchDetail inspects a single container and, if supported, fetches its live
-// stats and tail logs off the UI goroutine.
-func fetchDetail(parent context.Context, api DockerAPI, id string) tea.Cmd {
+// fetchDetail inspects a single container and fetches its logs concurrently,
+// decoupled from slow 1-second ContainerStats calls.
+func fetchDetail(parent context.Context, api DockerAPI, id string, seq int) tea.Cmd {
 	if api == nil || id == "" {
 		return nil
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(parent, requestTimeout)
 		defer cancel()
-		d, err := api.InspectContainer(ctx, id)
-		msg := detailMsg{id: id, detail: d, err: err}
-		if err != nil {
-			return msg
-		}
+		msg := detailMsg{id: id, seq: seq}
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			msg.detail, msg.err = api.InspectContainer(ctx, id)
+		}()
 		if tel, ok := api.(TelemetryAPI); ok {
-			if d.Running {
-				msg.stats, _ = tel.ContainerStats(ctx, id)
-			}
-			if lines, lerr := tel.ContainerLogs(ctx, id, docker.MaxLogLines); lerr == nil {
-				msg.logs = lines
-				msg.clusters = summarizer.ClusterLogs(lines)
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if lines, lerr := tel.ContainerLogs(ctx, id, docker.MaxLogLines); lerr == nil {
+					msg.logs = lines
+					msg.clusters = summarizer.ClusterLogs(lines)
+				}
+			}()
 		}
+		wg.Wait()
 		return msg
 	}
 }
 
-// runPulse executes the deterministic /whatsup engine across all containers.
-func runPulse(parent context.Context, api DockerAPI, containers []docker.Container) tea.Cmd {
+// runPulse executes the deterministic /whatsup engine across all containers
+// using a bounded worker pool, running Inspect, Stats, and Logs concurrently
+// per container.
+func runPulse(parent context.Context, api DockerAPI, containers []docker.Container, timeout time.Duration) tea.Cmd {
 	if api == nil {
 		return nil
 	}
+	if timeout <= 0 {
+		timeout = defaultPulseTimeout
+	}
 	list := append([]docker.Container(nil), containers...)
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(parent, 6*time.Second)
+		ctx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		if len(list) == 0 {
 			var err error
@@ -159,28 +192,73 @@ func runPulse(parent context.Context, api DockerAPI, containers []docker.Contain
 				return pulseMsg{err: err}
 			}
 		}
-		inputs := make([]summarizer.ContainerInput, 0, len(list))
+		inputs := make([]summarizer.ContainerInput, len(list))
 		tel, hasTel := api.(TelemetryAPI)
-		for _, c := range list {
-			d, err := api.InspectContainer(ctx, c.ID)
-			if err != nil {
-				d = docker.ContainerDetail{Container: c, ExitCode: c.ExitCode(), Running: c.State == "running"}
-			}
-			var st docker.Stats
-			var logs []string
-			if hasTel {
-				if d.Running {
-					st, _ = tel.ContainerStats(ctx, c.ID)
-				}
-				logs, _ = tel.ContainerLogs(ctx, c.ID, 200)
-			}
-			inputs = append(inputs, summarizer.ContainerInput{
-				Detail: d,
-				Stats:  st,
-				Logs:   logs,
-			})
+		var partialErrors atomic.Int32
+
+		workers := min(pulseWorkers, max(1, len(list)))
+		jobs := make(chan int, len(list))
+		for i := range list {
+			jobs <- i
 		}
-		return pulseMsg{report: summarizer.Analyze(inputs, 5)}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					c := list[idx]
+					var d docker.ContainerDetail
+					var dErr error
+					var st docker.Stats
+					var sErr error
+					var logs []string
+					var lErr error
+
+					var inner sync.WaitGroup
+					inner.Add(1)
+					go func() {
+						defer inner.Done()
+						d, dErr = api.InspectContainer(ctx, c.ID)
+					}()
+					if hasTel {
+						if c.State == "running" {
+							inner.Add(1)
+							go func() {
+								defer inner.Done()
+								st, sErr = tel.ContainerStats(ctx, c.ID)
+							}()
+						}
+						inner.Add(1)
+						go func() {
+							defer inner.Done()
+							logs, lErr = tel.ContainerLogs(ctx, c.ID, 200)
+						}()
+					}
+					inner.Wait()
+
+					if dErr != nil {
+						partialErrors.Add(1)
+						d = docker.ContainerDetail{Container: c, ExitCode: c.ExitCode(), Running: c.State == "running"}
+					}
+					if sErr != nil || lErr != nil {
+						partialErrors.Add(1)
+					}
+					inputs[idx] = summarizer.ContainerInput{
+						Detail: d,
+						Stats:  st,
+						Logs:   logs,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return pulseMsg{
+			report:        summarizer.Analyze(inputs, 5),
+			partialErrors: int(partialErrors.Load()),
+		}
 	}
 }
 
@@ -193,7 +271,7 @@ func scheduleMetrics() tea.Cmd {
 }
 
 // fetchMetrics collects a non-blocking live stats sample for a container.
-func fetchMetrics(parent context.Context, api DockerAPI, id string) tea.Cmd {
+func fetchMetrics(parent context.Context, api DockerAPI, id string, seq int) tea.Cmd {
 	tel, ok := api.(TelemetryAPI)
 	if !ok || id == "" {
 		return nil
@@ -202,7 +280,7 @@ func fetchMetrics(parent context.Context, api DockerAPI, id string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(parent, requestTimeout)
 		defer cancel()
 		st, err := tel.ContainerStats(ctx, id)
-		return metricsSampleMsg{id: id, stats: st, at: time.Now(), err: err}
+		return metricsSampleMsg{id: id, seq: seq, stats: st, at: time.Now(), err: err}
 	}
 }
 
