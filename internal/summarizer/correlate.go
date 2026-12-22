@@ -14,6 +14,13 @@ const (
 	HighMemThreshold = 85.0 // %
 )
 
+// AnalyzeOptions configures deterministic pulse correlation.
+type AnalyzeOptions struct {
+	MaxClusters  int
+	CPUThreshold float64
+	MemThreshold float64
+}
+
 // ContainerInput aggregates the signals of a single container for the
 // deterministic correlator.
 type ContainerInput struct {
@@ -24,40 +31,60 @@ type ContainerInput struct {
 
 // ContainerPulse is the synthesized summary for one container.
 type ContainerPulse struct {
-	Name         string
-	Image        string
-	State        string
-	Healthy      bool
-	Anomalies    []string     // deterministic state/resource anomalies
-	TopClusters  []LogCluster // top deduplicated log templates
-	ErrorCount   int          // total ERROR log lines
-	WarnCount    int          // total WARN log lines
-	TotalLines   int          // total raw log lines analyzed
-	CPUPercent   float64
-	MemPercent   float64
-	RestartCount int
-	ExitCode     int
-	OOMKilled    bool
+	ID           string       `json:"id"`
+	Name         string       `json:"name"`
+	Image        string       `json:"image"`
+	State        string       `json:"state"`
+	Healthy      bool         `json:"healthy"`
+	Anomalies    []string     `json:"anomalies,omitempty"`
+	TopClusters  []LogCluster `json:"top_clusters,omitempty"`
+	ErrorCount   int          `json:"error_count"`
+	WarnCount    int          `json:"warn_count"`
+	TotalLines   int          `json:"total_lines"`
+	CPUPercent   float64      `json:"cpu_percent"`
+	MemPercent   float64      `json:"mem_percent"`
+	RestartCount int          `json:"restart_count"`
+	ExitCode     int          `json:"exit_code"`
+	OOMKilled    bool         `json:"oom_killed"`
 }
 
-// Report is the executive pulse report returned by /whatsup (/pulse).
+// Report is the executive pulse report returned by /whatsup and -pulse.
 type Report struct {
-	GeneratedAt time.Time
-	Total       int
-	Running     int
-	Degraded    int
-	Failed      int
-	Containers  []ContainerPulse
+	GeneratedAt time.Time        `json:"generated_at"`
+	Total       int              `json:"total"`
+	Running     int              `json:"running"`
+	Degraded    int              `json:"degraded"`
+	Failed      int              `json:"failed"`
+	Stopped     int              `json:"stopped"`
+	Containers  []ContainerPulse `json:"containers"`
 }
 
 // Analyze correlates container states, resource spikes and deduplicated log
-// clusters into a compact, deterministic Report.
+// clusters into a compact, deterministic Report using default thresholds.
 func Analyze(inputs []ContainerInput, maxClusters int) Report {
-	if maxClusters <= 0 {
-		maxClusters = 5
+	return AnalyzeWithOptions(inputs, AnalyzeOptions{
+		MaxClusters:  maxClusters,
+		CPUThreshold: HighCPUThreshold,
+		MemThreshold: HighMemThreshold,
+	})
+}
+
+// AnalyzeWithOptions correlates container signals using configurable cluster
+// limits and CPU/RAM saturation thresholds.
+func AnalyzeWithOptions(inputs []ContainerInput, opts AnalyzeOptions) Report {
+	if opts.MaxClusters <= 0 {
+		opts.MaxClusters = 5
 	}
+	if opts.CPUThreshold <= 0 {
+		opts.CPUThreshold = HighCPUThreshold
+	}
+	if opts.MemThreshold <= 0 {
+		opts.MemThreshold = HighMemThreshold
+	}
+
+	now := time.Now()
 	rep := Report{
-		GeneratedAt: time.Now(),
+		GeneratedAt: now,
 		Total:       len(inputs),
 		Containers:  make([]ContainerPulse, 0, len(inputs)),
 	}
@@ -87,35 +114,50 @@ func Analyze(inputs []ContainerInput, maxClusters int) Report {
 		if d.Restarting {
 			anomalies = append(anomalies, "Container in restart loop (Restarting)")
 		}
-		if d.RestartCount > 0 {
+		if d.RestartCount > 0 && (d.Restarting || !d.Running || d.RestartCount >= 5 || (!d.StartedAt.IsZero() && now.Sub(d.StartedAt) < 24*time.Hour)) {
 			anomalies = append(anomalies, fmt.Sprintf("%d accumulated restarts", d.RestartCount))
 		}
 		if d.Health == "unhealthy" {
 			anomalies = append(anomalies, "Healthcheck status UNHEALTHY")
 		}
-		if st.CPUPercent >= HighCPUThreshold {
-			anomalies = append(anomalies, fmt.Sprintf("CPU spike: %.1f%%", st.CPUPercent))
+
+		cpuCap := 100.0
+		if d.NanoCPUs > 0 {
+			cpuCap = (float64(d.NanoCPUs) / 1e9) * 100.0
+		} else if st.OnlineCPUs > 0 {
+			cpuCap = float64(st.OnlineCPUs) * 100.0
 		}
-		if st.MemPercent >= HighMemThreshold {
+		normCPU := (st.CPUPercent / cpuCap) * 100.0
+		if normCPU >= opts.CPUThreshold {
+			if cpuCap > 100.0 || d.NanoCPUs > 0 {
+				anomalies = append(anomalies, fmt.Sprintf("CPU spike: %.1f%% (%.0f%% of cap)", st.CPUPercent, normCPU))
+			} else {
+				anomalies = append(anomalies, fmt.Sprintf("CPU spike: %.1f%%", st.CPUPercent))
+			}
+		}
+		if st.MemPercent >= opts.MemThreshold {
 			anomalies = append(anomalies, fmt.Sprintf("RAM pressure: %.1f%%", st.MemPercent))
 		}
-		if st.Throttled > 0 {
+		if st.Throttled > 0 && (st.ThrottlePeriods == 0 || float64(st.Throttled)/float64(st.ThrottlePeriods) >= 0.05 || st.Throttled >= 100) {
 			anomalies = append(anomalies, fmt.Sprintf("CPU throttling active (%d periods)", st.Throttled))
 		}
 
 		top := clusters
-		if len(top) > maxClusters {
-			top = top[:maxClusters]
+		if len(top) > opts.MaxClusters {
+			top = top[:opts.MaxClusters]
 		}
 
-		failed := !d.Running && (d.ExitCode != 0 || d.OOMKilled || d.Dead || d.State == "exited")
-		degraded := !failed && (len(anomalies) > 0 || errLines > 0)
+		failed := !d.Running && (d.ExitCode != 0 || d.OOMKilled || d.Dead)
+		cleanlyStopped := !d.Running && !failed
+		degraded := !failed && !cleanlyStopped && (len(anomalies) > 0 || errLines > 0)
 
 		switch {
 		case failed:
 			rep.Failed++
 		case degraded:
 			rep.Degraded++
+		case cleanlyStopped:
+			rep.Stopped++
 		default:
 			if d.Running {
 				rep.Running++
@@ -123,6 +165,7 @@ func Analyze(inputs []ContainerInput, maxClusters int) Report {
 		}
 
 		rep.Containers = append(rep.Containers, ContainerPulse{
+			ID:           d.ID,
 			Name:         d.Name,
 			Image:        d.Image,
 			State:        d.State,
