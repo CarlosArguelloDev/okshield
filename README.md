@@ -320,4 +320,8 @@ See [`AGENTS.md`](AGENTS.md) for architecture conventions and the atomic commit 
 
 OkShield is currently in pre-`v0.1.0` active development; automated CI workflows and tagged releases are still being set up.
 
-Released under the [MIT License](LICENSE).
+- **License:** [MIT License](LICENSE)
+- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security:** [SECURITY.md](SECURITY.md)
+- **Code of Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- **Changelog:** [CHANGELOG.md](CHANGELOG.md)
