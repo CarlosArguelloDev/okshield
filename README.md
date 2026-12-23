@@ -318,4 +318,6 @@ See [`AGENTS.md`](AGENTS.md) for architecture conventions and the atomic commit 
 
 ## Project Status & License
 
-OkShield is currently in pre-`v0.1.0` active development. Automated releases, CI workflows, and a formal open-source `LICENSE` file have not been added yet — please check back before redistributing.
+OkShield is currently in pre-`v0.1.0` active development; automated CI workflows and tagged releases are still being set up.
+
+Released under the [MIT License](LICENSE).
